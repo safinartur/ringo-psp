@@ -52,11 +52,18 @@
 #ifdef ENABLE_NOOP_RENDERER
 #include "noop_renderer.h"
 #endif
+#ifdef PLATFORM_PSP
+void pspMemMark(const char* tag, int minDeltaKB);
+extern const char* pspBakedCodePath;
+#include "gu_renderer.h"
+#endif
 #include "overlay_file_system.h"
 #if defined(USE_OPENAL)
 #include "al_audio_system.h"
 #elif defined(USE_MINIAUDIO)
 #include "ma_audio_system.h"
+#elif defined(USE_PSP_AUDIO)
+#include "psp_audio_system.h"
 #endif
 #include "noop_audio_system.h"
 #include "stb_ds.h"
@@ -463,7 +470,7 @@ void saveInputRecording() {
     }
 }
 
-#if !defined(_WIN32) && !defined(PLATFORM_VITA) && !defined(__SWITCH__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(PLATFORM_VITA) && !defined(__SWITCH__) && !defined(__wasi__) && !defined(PLATFORM_PSP)
 #define USE_CRASH_SIGNAL_HANDLER
 typedef struct { int key; struct sigaction value; } PreviousSignalActionEntry;
 static PreviousSignalActionEntry* previousSignalActions = nullptr;
@@ -596,8 +603,19 @@ int loop(CommandLineArgs args, const char *argv0) {
         options.lazyLoadRooms = args.lazyRooms;
         options.lazyLoadTextures = args.lazyTextures;
         options.lazyLoadAudio = args.lazyAudio;
+#ifdef PLATFORM_PSP
+        // Memory savers: collision masks and bytecode stay on the Memory Stick until they are needed
+        options.lazyLoadMasks = true;
+        options.bakedCodePath = pspBakedCodePath;
+#else
+        // Desktop check of the same path (needs a per-chunk load type)
+        if (getenv("BS_USE_BAKED_CODE") != nullptr) options.bakedCodePath = getenv("BS_USE_BAKED_CODE");
+#endif
         options.eagerlyLoadedRooms = args.eagerRooms;
         DataWin* dataWin = DataWin_parse(currentDataWinPath, options);
+#ifdef PLATFORM_PSP
+        pspMemMark("data.win parsed (total)", 0);
+#endif
 
         Gen8* gen8 = &dataWin->gen8;
         logInfo("Loaded \"%s\" (%d) successfully! [WAD Version %u / GameMaker version %u.%u.%u.%u]\n", gen8->name, gen8->gameID, gen8->wadVersion, dataWin->detectedFormat.major, dataWin->detectedFormat.minor, dataWin->detectedFormat.release, dataWin->detectedFormat.build);
@@ -615,6 +633,18 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         // Initialize VM
         VMContext* vm = VM_create(dataWin);
+#ifdef PLATFORM_PSP
+        pspMemMark("VM_create", 0);
+#else
+        // Desktop helper for the PSP build: write the patched bytecode to a baked code file and quit
+        if (getenv("BS_BAKE_CODE") != nullptr) {
+            // BS_BAKE_DROP_LANGS=bra,chn,... leaves the text of those languages out of memory on the PSP
+            uint8_t* stringMarks = VM_markCodeStrings(vm, getenv("BS_BAKE_DROP_LANGS"));
+            bool baked = DataWin_writeBakedCode(dataWin, getenv("BS_BAKE_CODE"), stringMarks);
+            fprintf(stderr, "Baked code file %s: %s (%u KB)\n", getenv("BS_BAKE_CODE"), baked ? "written" : "FAILED", (unsigned) (dataWin->bytecodeBlobSize / 1024));
+            exit(baked ? 0 : 1);
+        }
+#endif
 
         Profiler_setEnabled(&vm->profiler, args.profilerFramesBetween > 0);
 #ifdef ENABLE_VM_OPCODE_PROFILER
@@ -905,6 +935,11 @@ int loop(CommandLineArgs args, const char *argv0) {
             renderer = NoopRenderer_create();
         }
 #endif
+#ifdef PLATFORM_PSP
+        if (gfx == PSP_GU) {
+            renderer = GuRenderer_create(args.dataWinPath);
+        }
+#endif
 #ifdef ENABLE_LEGACY_GL
         if (gfx == LEGACY_GL) {
             renderer = GLLegacyRenderer_create();
@@ -970,6 +1005,8 @@ int loop(CommandLineArgs args, const char *argv0) {
             audioSystem = (AudioSystem*) AlAudioSystem_create();
 #elif defined(USE_MINIAUDIO)
             audioSystem = (AudioSystem*) MaAudioSystem_create(dataWin);
+#elif defined(USE_PSP_AUDIO)
+            audioSystem = (AudioSystem*) PspAudioSystem_create(args.dataWinPath);
 #else
             audioSystem = (AudioSystem*) NoopAudioSystem_create();
 #endif
@@ -977,6 +1014,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         // Initialize the runner
         Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, args.seed);
+#ifdef PLATFORM_PSP
+        pspMemMark("renderer + audio + Runner_create", 0);
+#endif
 
         if (!args.lazyTextures) {
             repeat(runner->dataWin->txtr.count, i) {
@@ -1049,6 +1089,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         // Initialize the first room and fire Game Start / Room Start events
         Runner_initFirstRoom(runner);
+#ifdef PLATFORM_PSP
+        pspMemMark("first room + global scripts", 0);
+#endif
 
         // Main loop
         bool debugShowCollisionMasks = false;
@@ -1250,7 +1293,17 @@ int loop(CommandLineArgs args, const char *argv0) {
 
             if (shouldStep) {
                 if (args.profilerFramesBetween > 0 && runner->frameCount > 0 && runner->frameCount % args.profilerFramesBetween == 0) {
-                    char* profilerReport = Profiler_createReport(vm->profiler, 20, args.profilerFramesBetween);
+#ifdef PROFILE_OPTIMES
+                    extern void VM_dumpOpTimes(int frames);
+                    VM_dumpOpTimes(args.profilerFramesBetween);
+#endif
+                    char* profilerReport = Profiler_createReport(vm->profiler,
+#ifdef PROFILE_BUILTINS
+                        60,
+#else
+                        20,
+#endif
+                        args.profilerFramesBetween);
                     if (profilerReport != nullptr) {
                         logInfo("%s\n", profilerReport);
                         free(profilerReport);

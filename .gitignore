@@ -11,3 +11,6 @@ compat/config.mk
 src/android/frontend/.gradle/
 src/android/frontend/app/.cxx/
 src/android/frontend/local.properties
+ringo/.venv/
+ringo/tools/libgmqoi.so
+__pycache__/

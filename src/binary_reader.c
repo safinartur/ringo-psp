@@ -17,6 +17,7 @@ void BinaryReader_setBuffer(BinaryReader* reader, uint8_t* buffer, size_t baseOf
     reader->bufferBase = baseOffset;
     reader->bufferSize = size;
     reader->bufferPos = 0;
+    reader->outsideBuffer = false;
 }
 
 void BinaryReader_clearBuffer(BinaryReader* reader) {
@@ -24,10 +25,15 @@ void BinaryReader_clearBuffer(BinaryReader* reader) {
     reader->bufferBase = 0;
     reader->bufferSize = 0;
     reader->bufferPos = 0;
+    reader->outsideBuffer = false;
+}
+
+static inline bool readsFromBuffer(const BinaryReader* reader) {
+    return reader->buffer != nullptr && !reader->outsideBuffer;
 }
 
 static void readCheck(BinaryReader* reader, void* dest, size_t bytes) {
-    if (reader->buffer != nullptr) {
+    if (readsFromBuffer(reader)) {
         if (reader->bufferPos + bytes > reader->bufferSize) {
             size_t absPos = reader->bufferBase + reader->bufferPos;
             logError("BinaryReader: buffer read error at position 0x%zX (requested %zu bytes, buffer has %zu remaining)\n", absPos, bytes, reader->bufferSize - reader->bufferPos);
@@ -108,11 +114,7 @@ void BinaryReader_readBytes(BinaryReader* reader, void* dest, size_t count) {
 uint8_t* BinaryReader_readBytesAt(BinaryReader* reader, size_t offset, size_t count) {
     uint8_t* buf = (uint8_t *)safeMalloc(count);
 
-    if (reader->buffer != nullptr) {
-        if (offset < reader->bufferBase || offset + count > reader->bufferBase + reader->bufferSize) {
-            logError("BinaryReader: readBytesAt offset 0x%zX+%zu out of buffer range [0x%zX, 0x%zX)\n", offset, count, reader->bufferBase, reader->bufferBase + reader->bufferSize);
-            abort();
-        }
+    if (reader->buffer != nullptr && offset >= reader->bufferBase && offset + count <= reader->bufferBase + reader->bufferSize) {
         size_t savedPos = reader->bufferPos;
         memcpy(buf, reader->buffer + (offset - reader->bufferBase), count);
         reader->bufferPos = savedPos;
@@ -121,13 +123,16 @@ uint8_t* BinaryReader_readBytesAt(BinaryReader* reader, size_t offset, size_t co
 
     long savedPos = ftell(reader->file);
     fseek(reader->file, (long) offset, SEEK_SET);
-    readCheck(reader, buf, count);
+    if (fread(buf, 1, count, reader->file) != count) {
+        logError("BinaryReader: readBytesAt offset 0x%zX+%zu out of bounds (file size 0x%zX)\n", offset, count, reader->fileSize);
+        abort();
+    }
     fseek(reader->file, savedPos, SEEK_SET);
     return buf;
 }
 
 void BinaryReader_skip(BinaryReader* reader, size_t bytes) {
-    if (reader->buffer != nullptr) {
+    if (readsFromBuffer(reader)) {
         reader->bufferPos += bytes;
         return;
     }
@@ -136,12 +141,11 @@ void BinaryReader_skip(BinaryReader* reader, size_t bytes) {
 
 void BinaryReader_seek(BinaryReader* reader, size_t position) {
     if (reader->buffer != nullptr) {
-        if (position < reader->bufferBase || position > reader->bufferBase + reader->bufferSize) {
-            logError("BinaryReader: buffer seek to 0x%zX out of buffer range [0x%zX, 0x%zX]\n", position, reader->bufferBase, reader->bufferBase + reader->bufferSize);
-            abort();
+        reader->outsideBuffer = position < reader->bufferBase || position > reader->bufferBase + reader->bufferSize;
+        if (!reader->outsideBuffer) {
+            reader->bufferPos = position - reader->bufferBase;
+            return;
         }
-        reader->bufferPos = position - reader->bufferBase;
-        return;
     }
 
     if (position > reader->fileSize) {
@@ -152,7 +156,7 @@ void BinaryReader_seek(BinaryReader* reader, size_t position) {
 }
 
 size_t BinaryReader_getPosition(BinaryReader* reader) {
-    if (reader->buffer != nullptr) {
+    if (readsFromBuffer(reader)) {
         return reader->bufferBase + reader->bufferPos;
     }
     return (size_t) ftell(reader->file);

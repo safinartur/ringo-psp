@@ -62,6 +62,20 @@ static inline RValue IntRValueHashMap_get(const IntRValueHashMap* map, int32_t k
     }
 }
 
+// Same lookup as IntRValueHashMap_findSlot, but inlined into the caller (the interpreter's hot variable reads and writes).
+static inline RValue* IntRValueHashMap_findSlotInline(IntRValueHashMap* map, int32_t key) {
+    if (map->capacity == 0) return nullptr;
+    IntRValueEntry* entries = map->entries;
+    uint32_t mask = map->mask;
+    uint32_t idx = ((uint32_t) key * 0x9E3779B9u) & mask;
+    while (true) {
+        int32_t slotKey = entries[idx].key;
+        if (slotKey == key) return &entries[idx].value;
+        if (slotKey == INT_RVALUE_HASHMAP_EMPTY_KEY) return nullptr;
+        idx = (idx + 1) & mask;
+    }
+}
+
 // Returns true if the map contains the given key. Used for variable_instance_exists() and similar existence checks.
 static inline bool IntRValueHashMap_contains(const IntRValueHashMap* map, int32_t key) {
     if (map->capacity == 0) return false;

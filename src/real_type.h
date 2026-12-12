@@ -92,4 +92,6 @@ static inline GMLReal GMLReal_bankersRound(GMLReal v) {
     return (fi & 1) == 0 ? f : f + 1.0;
 }
 
+#include "fast_real.h"
+
 #endif /* _BS_REAL_TYPE_H_ */

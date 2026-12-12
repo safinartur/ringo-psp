@@ -3981,6 +3981,101 @@ static RValue builtin_room_set_persistent(VMContext* ctx, RValue* args, MAYBE_UN
     return RValue_makeUndefined();
 }
 
+// room_set_* family: edits the room definition, takes effect the next time the room is entered.
+// Ringo Ishikawa reconfigures every room to its 240x135 view at boot with these.
+static Room* roomForEdit(VMContext* ctx, RValue arg, bool needPayload) {
+    DataWin* dw = ctx->runner->dataWin;
+    int32_t roomId = RValue_toInt32(arg);
+    if (0 > roomId || (uint32_t) roomId >= dw->room.count) return nullptr;
+    Room* room = &dw->room.rooms[roomId];
+    if (needPayload && !room->payloadLoaded) DataWin_loadRoomPayload(dw, roomId);
+    if (needPayload && room->views == nullptr) return nullptr;
+    // The edit lives in the payload: keep it loaded from now on, or leaving the room would drop the edit
+    // (Ringo came back from the game-over room to a 960x540 view, drawn at a quarter of the screen)
+    if (needPayload) room->eagerlyLoaded = true;
+    return room;
+}
+
+static RValue builtin_room_set_width(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("room_set_width", 2, RValue_makeUndefined());
+    Room* room = roomForEdit(ctx, args[0], false);
+    if (room != nullptr) room->width = (uint32_t) RValue_toInt32(args[1]);
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_room_set_height(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("room_set_height", 2, RValue_makeUndefined());
+    Room* room = roomForEdit(ctx, args[0], false);
+    if (room != nullptr) room->height = (uint32_t) RValue_toInt32(args[1]);
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_room_set_background_color(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("room_set_background_color", 3, RValue_makeUndefined());
+    Room* room = roomForEdit(ctx, args[0], false);
+    if (room != nullptr) {
+        room->backgroundColor = (uint32_t) RValue_toInt32(args[1]);
+        room->drawBackgroundColor = RValue_toBool(args[2]);
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_room_set_view_enabled(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("room_set_view_enabled", 2, RValue_makeUndefined());
+    Room* room = roomForEdit(ctx, args[0], false);
+    if (room != nullptr) {
+        if (RValue_toBool(args[1])) room->flags |= 1u; else room->flags &= ~1u;
+    }
+    return RValue_makeUndefined();
+}
+
+// room_set_viewport(room, vind, visible, xport, yport, wport, hport)
+static RValue builtin_room_set_viewport(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("room_set_viewport", 7, RValue_makeUndefined());
+    Room* room = roomForEdit(ctx, args[0], true);
+    int32_t vind = RValue_toInt32(args[1]);
+    if (room == nullptr || 0 > vind || vind >= MAX_VIEWS) return RValue_makeUndefined();
+    RoomView* view = &room->views[vind];
+    view->enabled = RValue_toBool(args[2]);
+    view->portX = RValue_toInt32(args[3]);
+    view->portY = RValue_toInt32(args[4]);
+    view->portWidth = RValue_toInt32(args[5]);
+    view->portHeight = RValue_toInt32(args[6]);
+    return RValue_makeUndefined();
+}
+
+// Room views here own their geometry (the default camera of a view is rebuilt from it on room load),
+// so there is no separate per-room camera object to hand out.
+static RValue builtin_room_get_camera(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(-1);
+}
+
+// room_set_camera(room, vind, camera): copies the camera's geometry into the room view definition.
+static RValue builtin_room_set_camera(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("room_set_camera", 3, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    Room* room = roomForEdit(ctx, args[0], true);
+    int32_t vind = RValue_toInt32(args[1]);
+    int32_t cameraId = RValue_toInt32(args[2]);
+    GMLCamera* camera = Runner_getCameraById(runner, cameraId);
+    if (room == nullptr || camera == nullptr || 0 > vind || vind >= MAX_VIEWS) return RValue_makeUndefined();
+    RoomView* view = &room->views[vind];
+    view->viewX = (int32_t) camera->viewX;
+    view->viewY = (int32_t) camera->viewY;
+    view->viewWidth = camera->viewWidth;
+    view->viewHeight = camera->viewHeight;
+    view->borderX = camera->borderX;
+    view->borderY = camera->borderY;
+    view->speedX = camera->speedX;
+    view->speedY = camera->speedY;
+    view->objectId = camera->objectId;
+    // The geometry now lives in the room view; release the user camera slot so 22 rooms don't exhaust the pool.
+    if (cameraId >= MAX_DEFAULT_ROOM_CAMERAS && MAX_CAMERAS > cameraId) {
+        runner->userCameras[cameraId - MAX_DEFAULT_ROOM_CAMERAS].allocated = false;
+    }
+    return RValue_makeUndefined();
+}
+
 // Extensions
 
 STUB_RETURN_FALSE(extension_exists)
@@ -6048,6 +6143,74 @@ static RValue builtin_ds_grid_get(VMContext* ctx, MAYBE_UNUSED RValue* args, MAY
     return RValue_makeIndependent(grid->items[x + (y * grid->width)]);
 }
 
+// Clamps a ds_grid region (corners in any order) to the grid. Returns false if it lies fully outside.
+static bool dsGridRegion(DsGrid* grid, RValue* args, int32_t* x1, int32_t* y1, int32_t* x2, int32_t* y2) {
+    int32_t ax = RValue_toInt32(args[1]), ay = RValue_toInt32(args[2]);
+    int32_t bx = RValue_toInt32(args[3]), by = RValue_toInt32(args[4]);
+    *x1 = ax < bx ? ax : bx; *x2 = ax < bx ? bx : ax;
+    *y1 = ay < by ? ay : by; *y2 = ay < by ? by : ay;
+    if (0 > *x1) *x1 = 0;
+    if (0 > *y1) *y1 = 0;
+    if (*x2 >= grid->width) *x2 = grid->width - 1;
+    if (*y2 >= grid->height) *y2 = grid->height - 1;
+    return *x2 >= *x1 && *y2 >= *y1;
+}
+
+static bool dsGridCellIsNumber(RValue v) {
+    return v.type == RVALUE_REAL || v.type == RVALUE_INT32 || v.type == RVALUE_INT64 || v.type == RVALUE_BOOL;
+}
+
+// ds_grid_get_max / ds_grid_get_min(index, x1, y1, x2, y2): largest / smallest number in the region (0 if none)
+static RValue dsGridMinMax(VMContext* ctx, RValue* args, int32_t argCount, bool wantMax) {
+    if (5 > argCount) return RValue_makeReal(0.0);
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    int32_t x1, y1, x2, y2;
+    if (grid == nullptr || !dsGridRegion(grid, args, &x1, &y1, &x2, &y2)) return RValue_makeReal(0.0);
+    bool found = false;
+    GMLReal best = 0.0;
+    for (int32_t x = x1; x2 >= x; x++) {
+        for (int32_t y = y1; y2 >= y; y++) {
+            RValue v = grid->items[x + (y * grid->width)];
+            if (!dsGridCellIsNumber(v)) continue;
+            GMLReal r = RValue_toReal(v);
+            if (!found || (wantMax ? r > best : best > r)) best = r;
+            found = true;
+        }
+    }
+    return RValue_makeReal(best);
+}
+
+static RValue builtin_ds_grid_get_max(VMContext* ctx, RValue* args, int32_t argCount) {
+    return dsGridMinMax(ctx, args, argCount, true);
+}
+
+static RValue builtin_ds_grid_get_min(VMContext* ctx, RValue* args, int32_t argCount) {
+    return dsGridMinMax(ctx, args, argCount, false);
+}
+
+// ds_grid_value_x / ds_grid_value_y(index, x1, y1, x2, y2, val): column / row of the first cell equal to val, -1 if none.
+// Scans column by column, top to bottom (as the HTML5 runner does).
+static RValue dsGridValuePos(VMContext* ctx, RValue* args, int32_t argCount, bool wantX) {
+    if (6 > argCount) return RValue_makeReal(-1.0);
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    int32_t x1, y1, x2, y2;
+    if (grid == nullptr || !dsGridRegion(grid, args, &x1, &y1, &x2, &y2)) return RValue_makeReal(-1.0);
+    for (int32_t x = x1; x2 >= x; x++) {
+        for (int32_t y = y1; y2 >= y; y++) {
+            if (rValuesLooselyEqual(ctx, grid->items[x + (y * grid->width)], args[5])) return RValue_makeReal((GMLReal) (wantX ? x : y));
+        }
+    }
+    return RValue_makeReal(-1.0);
+}
+
+static RValue builtin_ds_grid_value_x(VMContext* ctx, RValue* args, int32_t argCount) {
+    return dsGridValuePos(ctx, args, argCount, true);
+}
+
+static RValue builtin_ds_grid_value_y(VMContext* ctx, RValue* args, int32_t argCount) {
+    return dsGridValuePos(ctx, args, argCount, false);
+}
+
 static RValue builtin_ds_grid_add(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     REQUIRE_ARGC_AT_MOST("ds_grid_add", 4, RValue_makeUndefined());
 
@@ -6261,13 +6424,15 @@ static RValue dsGridReadNative(VMContext* ctx, DsGrid* grid, const char* hex) {
     size_t count = (size_t) width * (size_t) height;
     RValue* items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
 
-    size_t i = 0;
-    for (i = 0; count > i && !s.error; i++) {
-        items[i] = dsStreamReadValue(ctx->dataWin, &s, version);
+    // GameMaker stores the cells column by column (x outer, y inner), while items[] is laid out row by row
+    for (size_t i = 0; count > i && !s.error; i++) {
+        size_t x = i / (size_t) height;
+        size_t y = i % (size_t) height;
+        items[x + y * (size_t) width] = dsStreamReadValue(ctx->dataWin, &s, version);
     }
 
     if (s.error) {
-        for (size_t j = 0; count > j && j <= i; j++) {
+        for (size_t j = 0; count > j; j++) {
             RValue_free(&items[j]);
         }
         free(items);
@@ -6369,9 +6534,11 @@ static RValue builtin_ds_grid_write(VMContext* ctx, RValue* args, MAYBE_UNUSED i
     dsStreamAppendU32(&buf, 603);
     dsStreamAppendU32(&buf, (uint32_t) grid->width);
     dsStreamAppendU32(&buf, (uint32_t) grid->height);
-    int32_t count = grid->width * grid->height;
-    repeat(count, i) {
-        dsStreamWriteValue(&buf, grid->items[i]);
+    // GameMaker stores the cells column by column (x outer, y inner), while items[] is laid out row by row
+    repeat(grid->width, x) {
+        repeat(grid->height, y) {
+            dsStreamWriteValue(&buf, grid->items[x + (y * grid->width)]);
+        }
     }
     return dsStreamFinishToHexString(buf);
 }
@@ -9722,6 +9889,14 @@ static RValue builtinMouseClear(VMContext* ctx, RValue* args, int32_t argCount) 
     return RValue_makeUndefined();
 }
 
+// io_clear(): forget all held/pressed keys and mouse buttons (GameMaker semantics)
+static RValue builtin_io_clear(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = (Runner*) ctx->runner;
+    RunnerKeyboard_clear(runner->keyboard, VK_ANYKEY);
+    RunnerMouse_clear(runner->mouse, GML_MB_ANY);
+    return RValue_makeUndefined();
+}
+
 static RValue builtinMouseWheelUp(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     Runner* runner = (Runner*) ctx->runner;
     return RValue_makeBool(RunnerMouse_getWheelUp(runner->mouse));
@@ -11846,6 +12021,224 @@ static RValue builtin_psn_setup_trophies(MAYBE_UNUSED VMContext* ctx, RValue* ar
     return RValue_makeInt32(1);
 }
 
+// ===[ Soft surfaces: collision shapes drawn into surfaces ]===
+// Some renderers (PSP, noop) cannot read a surface back, so sprite_create_from_surface gave no sprite and objects
+// whose collision shape is drawn at runtime (Ringo's furniture: a filled quad drawn with draw_primitive into a
+// surface, turned into a sprite, then sprite_collision_mask) had no shape at all. We keep a 1-byte-per-pixel
+// coverage copy of what draw_clear/draw_primitive put into each user surface and build a mask-only sprite from it.
+#define SOFT_SURF_MAX 16
+#define SOFT_SURF_MAX_PIXELS (512 * 512)
+#define SOFT_PRIM_MAX_VERTS 256
+
+typedef struct {
+    int32_t id;        // surface id, -1 if the slot is free
+    int32_t w, h;
+    uint8_t clearVal;  // 0 = cleared transparent, 1 = cleared opaque (value used before the buffer exists)
+    uint8_t* px;       // 0 transparent, 1 opaque clear colour, 2 drawn shape; nullptr until a shape is drawn
+} SoftSurface;
+
+static SoftSurface softSurfs[SOFT_SURF_MAX];
+static bool softSurfsInit = false;
+static int32_t softPrimType = -1; // primitive type being recorded, -1 if not recording
+static int32_t softPrimSurface = -1;
+static float softPrimX[SOFT_PRIM_MAX_VERTS], softPrimY[SOFT_PRIM_MAX_VERTS];
+static bool softPrimOn[SOFT_PRIM_MAX_VERTS];
+static int32_t softPrimCount = 0;
+static uint32_t softFirstSpriteSlot = 0; // sprites below this index came from data.win
+
+static int32_t softCurrentTarget(Runner* runner) {
+    for (int32_t i = MAX_SURFACES - 1; i >= 0; i--) {
+        if (runner->surfaceStack[i] != -1) {
+            int32_t id = runner->surfaceStack[i];
+            return id == runner->applicationSurfaceId ? -1 : id;
+        }
+    }
+    return -1;
+}
+
+static SoftSurface* softFind(int32_t id, bool create) {
+    if (!softSurfsInit) {
+        repeat(SOFT_SURF_MAX, i) softSurfs[i].id = -1;
+        softSurfsInit = true;
+    }
+    if (0 > id) return nullptr;
+    repeat(SOFT_SURF_MAX, i) if (softSurfs[i].id == id) return &softSurfs[i];
+    if (!create) return nullptr;
+    repeat(SOFT_SURF_MAX, i) {
+        if (softSurfs[i].id == -1) {
+            softSurfs[i] = (SoftSurface) { .id = id, .w = 0, .h = 0, .clearVal = 0, .px = nullptr };
+            return &softSurfs[i];
+        }
+    }
+    return nullptr;
+}
+
+static void softForget(int32_t id) {
+    SoftSurface* s = softFind(id, false);
+    if (s == nullptr) return;
+    free(s->px);
+    s->px = nullptr;
+    s->id = -1;
+}
+
+static void softClear(Runner* runner, float alpha) {
+    int32_t target = softCurrentTarget(runner);
+    if (0 > target) return;
+    SoftSurface* s = softFind(target, true);
+    if (s == nullptr) return;
+    s->clearVal = alpha > 0.0f ? 1 : 0;
+    if (s->px != nullptr) memset(s->px, s->clearVal, (size_t) s->w * (size_t) s->h);
+}
+
+static void softPrimBegin(Runner* runner, int32_t type) {
+    softPrimType = -1;
+    softPrimCount = 0;
+    int32_t target = softCurrentTarget(runner);
+    if (0 > target || 4 > type || type > 6) return; // only pr_trianglelist (4), pr_trianglestrip (5), pr_trianglefan (6)
+    softPrimType = type;
+    softPrimSurface = target;
+}
+
+static void softPrimVertex(float x, float y, float alpha) {
+    if (0 > softPrimType || softPrimCount >= SOFT_PRIM_MAX_VERTS) return;
+    softPrimX[softPrimCount] = x;
+    softPrimY[softPrimCount] = y;
+    softPrimOn[softPrimCount] = alpha > 0.0f;
+    softPrimCount++;
+}
+
+static float softEdge(float ax, float ay, float bx, float by, float px, float py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+static void softFillTriangle(SoftSurface* s, int32_t a, int32_t b, int32_t c) {
+    if (!softPrimOn[a] && !softPrimOn[b] && !softPrimOn[c]) return;
+    float ax = softPrimX[a], ay = softPrimY[a], bx = softPrimX[b], by = softPrimY[b], cx = softPrimX[c], cy = softPrimY[c];
+    float area = softEdge(ax, ay, bx, by, cx, cy);
+    if (area == 0.0f) return;
+    float minX = fminf(ax, fminf(bx, cx)), maxX = fmaxf(ax, fmaxf(bx, cx));
+    float minY = fminf(ay, fminf(by, cy)), maxY = fmaxf(ay, fmaxf(by, cy));
+    int32_t x0 = (int32_t) floorf(minX), x1 = (int32_t) ceilf(maxX);
+    int32_t y0 = (int32_t) floorf(minY), y1 = (int32_t) ceilf(maxY);
+    if (0 > x0) x0 = 0;
+    if (0 > y0) y0 = 0;
+    if (x1 > s->w - 1) x1 = s->w - 1;
+    if (y1 > s->h - 1) y1 = s->h - 1;
+    for (int32_t y = y0; y1 >= y; y++) {
+        for (int32_t x = x0; x1 >= x; x++) {
+            // Pixel centre test, edges included (a filled quad then covers its whole span)
+            float px = (float) x + 0.5f, py = (float) y + 0.5f;
+            float w0 = softEdge(bx, by, cx, cy, px, py);
+            float w1 = softEdge(cx, cy, ax, ay, px, py);
+            float w2 = softEdge(ax, ay, bx, by, px, py);
+            bool inside = area > 0.0f ? (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) : (0.0f >= w0 && 0.0f >= w1 && 0.0f >= w2);
+            if (inside) s->px[(size_t) y * (size_t) s->w + (size_t) x] = 2;
+        }
+    }
+}
+
+static void softPrimEnd(Runner* runner) {
+    int32_t type = softPrimType;
+    softPrimType = -1;
+    if (0 > type || 3 > softPrimCount) return;
+    SoftSurface* s = softFind(softPrimSurface, true);
+    if (s == nullptr) return;
+    if (s->px == nullptr) {
+        int32_t w = (int32_t) runner->renderer->vtable->getSurfaceWidth(runner->renderer, softPrimSurface);
+        int32_t h = (int32_t) runner->renderer->vtable->getSurfaceHeight(runner->renderer, softPrimSurface);
+        if (0 >= w || 0 >= h || (int64_t) w * h > SOFT_SURF_MAX_PIXELS) return;
+        s->w = w;
+        s->h = h;
+        s->px = (uint8_t*) safeMalloc((size_t) w * (size_t) h);
+        memset(s->px, s->clearVal, (size_t) w * (size_t) h);
+    }
+    if (type == 4) {
+        for (int32_t i = 0; softPrimCount >= i + 3; i += 3) softFillTriangle(s, i, i + 1, i + 2);
+    } else if (type == 5) {
+        for (int32_t i = 0; softPrimCount >= i + 3; i++) softFillTriangle(s, i, i + 1, i + 2);
+    } else {
+        for (int32_t i = 1; softPrimCount >= i + 2; i++) softFillTriangle(s, 0, i, i + 1);
+    }
+}
+
+// Builds a sprite with only a collision mask (no image) from a soft surface. Returns -1 if there is nothing to build from.
+static int32_t softCreateSprite(Runner* runner, int32_t surfaceId, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, int32_t xorig, int32_t yorig) {
+    SoftSurface* s = softFind(surfaceId, false);
+    if (s == nullptr || s->px == nullptr || 0 >= w || 0 >= h) return -1;
+    DataWin* dw = runner->dataWin;
+    if (softFirstSpriteSlot == 0) softFirstSpriteSlot = dw->sprt.count;
+
+    // removeback: the colour of the bottom-left pixel becomes transparent
+    int32_t blx = x, bly = y + h - 1;
+    uint8_t back = 255;
+    if (removeback && blx >= 0 && bly >= 0 && s->w > blx && s->h > bly) back = s->px[(size_t) bly * (size_t) s->w + (size_t) blx];
+
+    uint32_t bytesPerRow = ((uint32_t) w + 7) / 8;
+    uint8_t* mask = (uint8_t*) safeCalloc((size_t) bytesPerRow * (size_t) h, 1);
+    int32_t left = w, right = -1, top = h, bottom = -1;
+    repeat(h, my) {
+        repeat(w, mx) {
+            int32_t sx = x + (int32_t) mx, sy = y + (int32_t) my;
+            uint8_t v = (sx >= 0 && sy >= 0 && s->w > sx && s->h > sy) ? s->px[(size_t) sy * (size_t) s->w + (size_t) sx] : 0;
+            if (v == 0 || v == back) continue;
+            mask[my * bytesPerRow + (mx >> 3)] |= (uint8_t) (1 << (7 - (mx & 7)));
+            if (left > (int32_t) mx) left = (int32_t) mx;
+            if ((int32_t) mx > right) right = (int32_t) mx;
+            if (top > (int32_t) my) top = (int32_t) my;
+            if ((int32_t) my > bottom) bottom = (int32_t) my;
+        }
+    }
+    if (0 > right) { left = 0; right = w - 1; top = 0; bottom = h - 1; }
+
+    uint32_t idx = DataWin_allocSpriteSlot(dw, softFirstSpriteSlot);
+    Sprite* spr = &dw->sprt.sprites[idx];
+    const char* keepName = spr->name;
+    memset(spr, 0, sizeof(Sprite));
+    spr->name = keepName;
+    spr->present = true;
+    spr->width = (uint32_t) w;
+    spr->height = (uint32_t) h;
+    spr->originX = xorig;
+    spr->originY = yorig;
+    spr->marginLeft = left;
+    spr->marginRight = right;
+    spr->marginTop = top;
+    spr->marginBottom = bottom;
+    spr->bboxMode = 0;
+    spr->sepMasks = 0; // rectangle until sprite_collision_mask asks for precise
+    spr->textureCount = 1; // keeps the slot taken; tpag -1 draws nothing
+    spr->tpagIndices = (int32_t*) safeMalloc(sizeof(int32_t));
+    spr->tpagIndices[0] = -1;
+    spr->maskCount = 1;
+    spr->masks = (uint8_t**) safeMalloc(sizeof(uint8_t*));
+    spr->masks[0] = mask;
+    spr->maskWidth = (uint32_t) w;
+    spr->maskHeight = (uint32_t) h;
+    static int softNotes = 0;
+    if (12 > softNotes) {
+        softNotes++;
+        logInfo("Soft sprite %u (%dx%d) from surface %d, shape box %d..%d x %d..%d\n", idx, w, h, surfaceId, left, right, top, bottom);
+    }
+    return (int32_t) idx;
+}
+
+static bool softIsSoftSprite(Runner* runner, int32_t spriteIndex) {
+    DataWin* dw = runner->dataWin;
+    if (softFirstSpriteSlot == 0 || (uint32_t) spriteIndex < softFirstSpriteSlot || spriteIndex < 0 || (uint32_t) spriteIndex >= dw->sprt.count) return false;
+    Sprite* spr = &dw->sprt.sprites[spriteIndex];
+    return spr->textureCount == 1 && spr->tpagIndices != nullptr && spr->tpagIndices[0] == -1 && spr->maskFileOffset == 0;
+}
+
+static void softDeleteSprite(Runner* runner, int32_t spriteIndex) {
+    Sprite* spr = &runner->dataWin->sprt.sprites[spriteIndex];
+    repeat(spr->maskCount, i) free(spr->masks[i]);
+    free(spr->masks);
+    free(spr->tpagIndices);
+    const char* keepName = spr->name;
+    memset(spr, 0, sizeof(Sprite));
+    spr->name = keepName;
+}
+
 // Draw functions
 static RValue builtin_draw_primitive_begin(MAYBE_UNUSED VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
     if (1 > argCount) {
@@ -11857,6 +12250,7 @@ static RValue builtin_draw_primitive_begin(MAYBE_UNUSED VMContext* ctx, RValue* 
     if (runner->renderer == nullptr) return RValue_makeUndefined();
 
     int32_t primitiveType = RValue_toInt32(args[0]);
+    softPrimBegin(runner, primitiveType);
     Renderer_primitiveBegin(runner->renderer, primitiveType);
     return RValue_makeUndefined();
 }
@@ -11880,6 +12274,7 @@ static RValue builtin_draw_primitive_end(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUS
     Runner* runner = ctx->runner;
     if (runner->renderer == nullptr) return RValue_makeUndefined();
 
+    softPrimEnd(runner);
     Renderer_primitiveEnd(runner->renderer);
     return RValue_makeUndefined();
 }
@@ -11901,6 +12296,7 @@ static RValue builtin_draw_vertex(MAYBE_UNUSED VMContext* ctx, RValue* args, MAY
     float u = 0.0f;
     float v = 0.0f;
 
+    softPrimVertex(x, y, alpha);
     Renderer_drawVertex(runner->renderer, x, y, z, color, alpha, u, v);
     return RValue_makeUndefined();
 }
@@ -11925,6 +12321,7 @@ static RValue builtin_draw_vertex_color(MAYBE_UNUSED VMContext* ctx, RValue* arg
     if (alpha > 1.0f) alpha = 1.0f;
     if (alpha < 0.0f) alpha = 0.0f;
 
+    softPrimVertex(x, y, alpha);
     Renderer_drawVertex(runner->renderer, x, y, z, color, alpha, u, v);
     return RValue_makeUndefined();
 }
@@ -12321,6 +12718,7 @@ static RValue builtin_draw_clear(VMContext* ctx, RValue* args, MAYBE_UNUSED int3
     Runner* runner = ctx->runner;
     if (runner->renderer != nullptr) {
         uint32_t color = RValue_toColour(args[0]);
+        softClear(runner, 1.0f);
         runner->renderer->vtable->clearScreen(runner->renderer, color, 1.0f);
     }
     return RValue_makeUndefined();
@@ -12331,6 +12729,7 @@ static RValue builtin_draw_clear_alpha(VMContext* ctx, RValue* args, MAYBE_UNUSE
     if (runner->renderer != nullptr) {
         uint32_t color = RValue_toColour(args[0]);
         float alpha = RValue_toReal(args[1]);
+        softClear(runner, alpha);
         runner->renderer->vtable->clearScreen(runner->renderer, color, alpha);
     }
     return RValue_makeUndefined();
@@ -13195,6 +13594,7 @@ static RValue builtin_surface_create(VMContext* ctx, RValue* args, MAYBE_UNUSED 
     Runner* runner = ctx->runner;
     if (runner->renderer != nullptr) {
         int32_t surfaceId = Renderer_createSurface(runner->renderer, width,height);
+        softForget(surfaceId); // a reused id starts empty
         return RValue_makeReal(surfaceId);
     }
     return RValue_makeReal(0.0);
@@ -13328,6 +13728,7 @@ static RValue builtin_surface_free(VMContext* ctx, RValue* args, MAYBE_UNUSED in
     int32_t surfaceId = (int32_t) RValue_toReal(args[0]);
 
     Runner* runner = ctx->runner;
+    softForget(surfaceId);
     if (runner->renderer != nullptr) {
         runner->renderer->vtable->surfaceFree(runner->renderer, surfaceId);
     }
@@ -13653,6 +14054,27 @@ static RValue builtin_sprite_set_bbox(VMContext* ctx, RValue* args, int32_t argC
     return RValue_makeUndefined();
 }
 
+// sprite_collision_mask(ind, sepmasks, bboxmode, bbleft, bbtop, bbright, bbbottom, kind, tolerance)
+// Only applied to sprites built from soft surfaces (their mask is exact coverage, so tolerance does not matter).
+static RValue builtin_sprite_collision_mask(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (9 > argCount) return RValue_makeUndefined();
+    Runner* runner = ctx->runner;
+    int32_t spriteIndex = RValue_toInt32(args[0]);
+    if (!softIsSoftSprite(runner, spriteIndex)) return RValue_makeUndefined();
+    Sprite* spr = &runner->dataWin->sprt.sprites[spriteIndex];
+    int32_t bboxMode = RValue_toInt32(args[2]);
+    int32_t kind = RValue_toInt32(args[7]);
+    spr->bboxMode = (uint32_t) bboxMode;
+    if (bboxMode == 2) {
+        spr->marginLeft = RValue_toInt32(args[3]);
+        spr->marginTop = RValue_toInt32(args[4]);
+        spr->marginRight = RValue_toInt32(args[5]);
+        spr->marginBottom = RValue_toInt32(args[6]);
+    }
+    spr->sepMasks = kind == 0 ? 1 : 0; // bboxkind_precise -> precise, others -> rectangle
+    return RValue_makeUndefined();
+}
+
 // sprite_set_offset(sprite_index, xoff, yoff)
 static RValue builtin_sprite_set_offset(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
     int32_t spriteIndex = (int32_t) RValue_toReal(args[0]);
@@ -13678,6 +14100,13 @@ static RValue builtin_sprite_create_from_surface(VMContext* ctx, RValue* args, M
     int32_t yorig = RValue_toInt32(args[8]);
 
     int32_t result = runner->renderer->vtable->createSpriteFromSurface(runner->renderer, surfaceId, x, y, w, h, removeback, smooth, xorig, yorig);
+    if (0 > result) result = softCreateSprite(runner, surfaceId, x, y, w, h, removeback, xorig, yorig);
+    // Journal note (first few times): on the PSP there are no user surfaces, so the game gets no sprite here
+    static int failedNotes = 0;
+    if (0 > result && 12 > failedNotes) {
+        failedNotes++;
+        logWarn("sprite_create_from_surface gave no sprite: %s, %dx%d\n", VM_getCurrentCallFrameCodeName(ctx), w, h);
+    }
     return RValue_makeReal((GMLReal) result);
 }
 
@@ -13687,6 +14116,10 @@ static RValue builtin_sprite_delete(VMContext* ctx, RValue* args, MAYBE_UNUSED i
     if (runner->renderer == nullptr || runner->renderer->vtable->deleteSprite == nullptr) return RValue_makeUndefined();
 
     int32_t spriteIndex = RValue_toInt32(args[0]);
+    if (softIsSoftSprite(runner, spriteIndex)) {
+        softDeleteSprite(runner, spriteIndex);
+        return RValue_makeUndefined();
+    }
     runner->renderer->vtable->deleteSprite(runner->renderer, spriteIndex);
     return RValue_makeUndefined();
 }
@@ -14331,6 +14764,9 @@ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t 
                 int32_t endX   = (int32_t) GMLReal_ceil(iRight);
                 int32_t startY = (int32_t) GMLReal_floor(iTop);
                 int32_t endY   = (int32_t) GMLReal_ceil(iBottom);
+                // A zero-width or zero-height rectangle still tests its pixel row/column, as in GameMaker
+                if (startX >= endX) endX = startX + 1;
+                if (startY >= endY) endY = startY + 1;
 
                 for (int32_t py = startY; endY > py && !found; py++) {
                     for (int32_t px = startX; endX > px && !found; px++) {
@@ -14420,6 +14856,9 @@ static RValue builtin_collision_circle(VMContext* ctx, RValue* args, int32_t arg
                         int32_t endX   = (int32_t) GMLReal_ceil(iRight);
                         int32_t startY = (int32_t) GMLReal_floor(iTop);
                         int32_t endY   = (int32_t) GMLReal_ceil(iBottom);
+                        // A zero-width or zero-height rectangle still tests its pixel row/column, as in GameMaker
+                        if (startX >= endX) endX = startX + 1;
+                        if (startY >= endY) endY = startY + 1;
 
                         for (int32_t py = startY; endY > py && !found; py++) {
                             for (int32_t px = startX; endX > px && !found; px++) {
@@ -14514,6 +14953,9 @@ static RValue builtin_collision_ellipse(VMContext* ctx, RValue* args, int32_t ar
                         int32_t endX   = (int32_t) GMLReal_ceil(iRight);
                         int32_t startY = (int32_t) GMLReal_floor(iTop);
                         int32_t endY   = (int32_t) GMLReal_ceil(iBottom);
+                        // A zero-width or zero-height rectangle still tests its pixel row/column, as in GameMaker
+                        if (startX >= endX) endX = startX + 1;
+                        if (startY >= endY) endY = startY + 1;
 
                         for (int32_t py = startY; endY > py && !found; py++) {
                             for (int32_t px = startX; endX > px && !found; px++) {
@@ -14691,6 +15133,9 @@ static RValue builtin_collision_rectangle_list(VMContext* ctx, RValue* args, int
                         int32_t endX   = (int32_t) GMLReal_ceil(iRight);
                         int32_t startY = (int32_t) GMLReal_floor(iTop);
                         int32_t endY   = (int32_t) GMLReal_ceil(iBottom);
+                        // A zero-width or zero-height rectangle still tests its pixel row/column, as in GameMaker
+                        if (startX >= endX) endX = startX + 1;
+                        if (startY >= endY) endY = startY + 1;
 
                         for (int32_t py = startY; endY > py && !found; py++) {
                             for (int32_t px = startX; endX > px && !found; px++) {
@@ -14785,6 +15230,9 @@ static RValue builtin_collision_circle_list(VMContext* ctx, RValue* args, int32_
                         int32_t endX   = (int32_t) GMLReal_ceil(iRight);
                         int32_t startY = (int32_t) GMLReal_floor(iTop);
                         int32_t endY   = (int32_t) GMLReal_ceil(iBottom);
+                        // A zero-width or zero-height rectangle still tests its pixel row/column, as in GameMaker
+                        if (startX >= endX) endX = startX + 1;
+                        if (startY >= endY) endY = startY + 1;
 
                         for (int32_t py = startY; endY > py && !found; py++) {
                             for (int32_t px = startX; endX > px && !found; px++) {
@@ -14883,6 +15331,9 @@ static RValue builtin_collision_ellipse_list(VMContext* ctx, RValue* args, int32
                         int32_t endX   = (int32_t) GMLReal_ceil(iRight);
                         int32_t startY = (int32_t) GMLReal_floor(iTop);
                         int32_t endY   = (int32_t) GMLReal_ceil(iBottom);
+                        // A zero-width or zero-height rectangle still tests its pixel row/column, as in GameMaker
+                        if (startX >= endX) endX = startX + 1;
+                        if (startY >= endY) endY = startY + 1;
 
                         for (int32_t py = startY; endY > py && !found; py++) {
                             for (int32_t px = startX; endX > px && !found; px++) {
@@ -24828,6 +25279,13 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "room_next", builtin_room_next);
     VM_registerBuiltin(ctx, "room_previous", builtin_room_previous);
     VM_registerBuiltin(ctx, "room_set_persistent", builtin_room_set_persistent);
+    VM_registerBuiltin(ctx, "room_set_width", builtin_room_set_width);
+    VM_registerBuiltin(ctx, "room_set_height", builtin_room_set_height);
+    VM_registerBuiltin(ctx, "room_set_background_color", builtin_room_set_background_color);
+    VM_registerBuiltin(ctx, "room_set_view_enabled", builtin_room_set_view_enabled);
+    VM_registerBuiltin(ctx, "room_set_viewport", builtin_room_set_viewport);
+    VM_registerBuiltin(ctx, "room_get_camera", builtin_room_get_camera);
+    VM_registerBuiltin(ctx, "room_set_camera", builtin_room_set_camera);
 
     // Extension
     VM_registerBuiltin(ctx, "extension_exists", builtin_extension_exists);
@@ -24983,6 +25441,10 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "ds_grid_height", builtin_ds_grid_height);
     VM_registerBuiltin(ctx, "ds_grid_set", builtin_ds_grid_set);
     VM_registerBuiltin(ctx, "ds_grid_get", builtin_ds_grid_get);
+    VM_registerBuiltin(ctx, "ds_grid_get_max", builtin_ds_grid_get_max);
+    VM_registerBuiltin(ctx, "ds_grid_get_min", builtin_ds_grid_get_min);
+    VM_registerBuiltin(ctx, "ds_grid_value_x", builtin_ds_grid_value_x);
+    VM_registerBuiltin(ctx, "ds_grid_value_y", builtin_ds_grid_value_y);
     VM_registerBuiltin(ctx, "ds_grid_add", builtin_ds_grid_add);
     VM_registerBuiltin(ctx, "ds_grid_resize", builtin_ds_grid_resize);
     VM_registerBuiltin(ctx, "ds_grid_copy", builtin_ds_grid_copy);
@@ -25205,6 +25667,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "mouse_check_button_pressed", builtinMouseCheckButtonPressed);
     VM_registerBuiltin(ctx, "mouse_check_button_released", builtinMouseCheckButtonReleased);
     VM_registerBuiltin(ctx, "mouse_clear", builtinMouseClear);
+    VM_registerBuiltin(ctx, "io_clear", builtin_io_clear);
     VM_registerBuiltin(ctx, "mouse_wheel_up", builtinMouseWheelUp);
     VM_registerBuiltin(ctx, "mouse_wheel_down", builtinMouseWheelDown);
 
@@ -25486,6 +25949,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "sprite_set_bbox_mode", builtin_sprite_set_bbox_mode);
     VM_registerBuiltin(ctx, "sprite_set_bbox", builtin_sprite_set_bbox);
     VM_registerBuiltin(ctx, "sprite_set_offset", builtin_sprite_set_offset);
+    VM_registerBuiltin(ctx, "sprite_collision_mask", builtin_sprite_collision_mask);
     VM_registerBuiltin(ctx, "sprite_create_from_surface", builtin_sprite_create_from_surface);
     VM_registerBuiltin(ctx, "sprite_delete", builtin_sprite_delete);
 

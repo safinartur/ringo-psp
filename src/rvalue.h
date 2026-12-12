@@ -548,11 +548,11 @@ static inline void RValue_free(RValue* val) {
 static inline GMLReal RValue_toReal(RValue val) {
     switch (val.type) {
         case RVALUE_REAL:   return val.real;
-        case RVALUE_INT32:  return (GMLReal) val.int32;
+        case RVALUE_INT32:  return GMLReal_fromInt32(val.int32);
 #ifndef NO_RVALUE_INT64
         case RVALUE_INT64:  return (GMLReal) val.int64;
 #endif
-        case RVALUE_BOOL:   return (GMLReal) val.int32;
+        case RVALUE_BOOL:   return GMLReal_fromInt32(val.int32);
         case RVALUE_STRING: return GMLReal_strtod(val.string, nullptr);
         case RVALUE_ARRAY:  return 0.0;
 #if IS_WAD17_OR_HIGHER_ENABLED
@@ -566,7 +566,13 @@ static inline GMLReal RValue_toReal(RValue val) {
 
 static inline int32_t RValue_toInt32(RValue val) {
     switch (val.type) {
-        case RVALUE_REAL:   return (int32_t) val.real;
+        case RVALUE_REAL: {
+#ifdef FAST_REAL_ENABLED
+            int32_t whole;
+            if (FastReal_truncToInt32(val.real, &whole)) return whole;
+#endif
+            return (int32_t) val.real;
+        }
         case RVALUE_INT32:  return val.int32;
 #ifndef NO_RVALUE_INT64
         case RVALUE_INT64:  return (int32_t) val.int64;
@@ -627,7 +633,11 @@ static inline int64_t RValue_toInt64(RValue val) {
 
 static inline bool RValue_toBool(RValue val) {
     switch (val.type) {
+#ifdef FAST_REAL_ENABLED
+        case RVALUE_REAL:   return FastReal_greaterThanHalf(val.real);
+#else
         case RVALUE_REAL:   return val.real > 0.5;
+#endif
         case RVALUE_INT32:  return val.int32 > 0;
 #ifndef NO_RVALUE_INT64
         case RVALUE_INT64:  return val.int64 > 0;

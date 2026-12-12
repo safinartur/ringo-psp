@@ -483,7 +483,7 @@ static inline bool tryFastVarRead(VMContext* ctx, int32_t instanceType, Variable
         case INSTANCE_SELF: {
             Instance* inst = (Instance*) ctx->currentCallFrame->self;
             if (inst == nullptr) return false;
-            RValue* slot = IntRValueHashMap_findSlot(&inst->selfVars, varDef->varID);
+            RValue* slot = IntRValueHashMap_findSlotInline(&inst->selfVars, varDef->varID);
             if (slot == nullptr)
                 return false;
             *out = *slot;
@@ -499,7 +499,7 @@ static inline bool tryFastVarRead(VMContext* ctx, int32_t instanceType, Variable
         }
         case INSTANCE_GLOBAL: {
             Instance* inst = (Instance*) ctx->globalScopeInstance;
-            RValue* slot = IntRValueHashMap_findSlot(&inst->selfVars, varDef->varID);
+            RValue* slot = IntRValueHashMap_findSlotInline(&inst->selfVars, varDef->varID);
             if (slot == nullptr)
                 return false;
             *out = *slot;
@@ -509,7 +509,7 @@ static inline bool tryFastVarRead(VMContext* ctx, int32_t instanceType, Variable
         case INSTANCE_OTHER: {
             Instance* inst = (Instance*) ctx->currentCallFrame->other;
             if (inst == nullptr) return false;
-            RValue* slot = IntRValueHashMap_findSlot(&inst->selfVars, varDef->varID);
+            RValue* slot = IntRValueHashMap_findSlotInline(&inst->selfVars, varDef->varID);
             if (slot == nullptr)
                 return false;
             *out = *slot;
@@ -1326,7 +1326,7 @@ static void handlePushImmediate(VMContext* ctx, OpWord opword) {
 static inline RValue coerceIntStoreToReal(RValue val, uint8_t type2) {
     if (type2 == GML_TYPE_INT32 || type2 == GML_TYPE_INT64 || type2 == GML_TYPE_INT16) {
         if (val.type == RVALUE_INT32) {
-            return RValue_makeReal((GMLReal) val.int32);
+            return RValue_makeReal(GMLReal_fromInt32(val.int32));
         }
 #ifndef NO_RVALUE_INT64
         if (val.type == RVALUE_INT64) {
@@ -2007,7 +2007,13 @@ static void handleCall(VMContext* ctx, OpWord opword, const uint8_t* extraData) 
     // Fast path: cached builtin function pointer
     if (cache->builtin != nullptr) {
         BuiltinFunc builtin = (BuiltinFunc) cache->builtin;
+#if defined(ENABLE_VM_GML_PROFILER) && defined(PROFILE_BUILTINS)
+        if (ctx->profiler != nullptr) Profiler_enter(ctx->profiler, ctx->dataWin->func.functions[funcIndex].name);
+#endif
         RValue result = builtin(ctx, args, argCount);
+#if defined(ENABLE_VM_GML_PROFILER) && defined(PROFILE_BUILTINS)
+        if (ctx->profiler != nullptr) Profiler_exit(ctx->profiler);
+#endif
         // Free arguments
         if (args != nullptr) {
             repeat(argCount, i) {
@@ -2795,11 +2801,60 @@ static void unwindVMStack(VMContext* ctx, int32_t newStackTop) {
     ctx->stack.top = newStackTop;
 }
 
+static RValue executeBytecodeInstructionsWithBase(VMContext* ctx, CodeEntry* code, const uint8_t* loadedBytecode);
+
+// Keeps the script's bytecode in memory while it runs (it may be read from disk here when bytecode is lazy)
 static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
+    const uint8_t* loadedBytecode = DataWin_acquireCode(ctx->dataWin, code);
+    RValue result = executeBytecodeInstructionsWithBase(ctx, code, loadedBytecode);
+    DataWin_releaseCode(ctx->dataWin, code);
+    return result;
+}
+
+#ifdef PROFILE_OPTIMES
+#include <pspkernel.h>
+static uint32_t opTimeSum[65536]; // microseconds
+static uint32_t opTimeCnt[65536];
+static uint32_t opTimeLastKey;
+static uint32_t opTimeLastT;
+static DataWin* opTimeDw;
+static void opTimeMark(uint32_t nextKey) {
+    uint32_t nowT = sceKernelGetSystemTimeLow();
+    if (opTimeLastKey != 0) { opTimeSum[opTimeLastKey] += nowT - opTimeLastT; opTimeCnt[opTimeLastKey]++; }
+    opTimeLastKey = nextKey;
+    opTimeLastT = sceKernelGetSystemTimeLow();
+}
+void VM_dumpOpTimes(int frames) {
+    opTimeLastKey = 0;
+    // Cost of the measurement itself: the same pair of timer calls with nothing between them.
+    uint32_t calib = 0;
+    for (int i = 0; i < 20000; i++) { uint32_t a = sceKernelGetSystemTimeLow(); uint32_t b = sceKernelGetSystemTimeLow(); calib += b - a; }
+    uint32_t baseNs = calib / 20; // ns per pair
+    uint64_t total = 0; uint32_t totalCnt = 0;
+    for (int i = 0; i < 65536; i++) { total += opTimeSum[i]; totalCnt += opTimeCnt[i]; }
+    logInfo("OPTIMES total %u us/frame raw, %u ops/frame, timer pair %u ns\n", (unsigned) (total / frames), (unsigned) (totalCnt / frames), (unsigned) baseNs);
+    for (int n = 0; n < 70; n++) {
+        int best = -1;
+        for (int i = 0; i < 65536; i++) if (opTimeSum[i] != 0 && (best < 0 || opTimeSum[i] > opTimeSum[best])) best = i;
+        if (best < 0) break;
+        uint32_t each = (uint32_t) ((uint64_t) opTimeSum[best] * 1000 / (opTimeCnt[best] ? opTimeCnt[best] : 1));
+        if (best >= 0x2000 && 0x4000 > best && opTimeDw != nullptr)
+            logInfo("OPTIMES call %s: %u.%u calls/frame, %u ns each raw\n", opTimeDw->func.functions[best - 0x2000].name,
+                    (unsigned) (opTimeCnt[best] / frames), (unsigned) (opTimeCnt[best] * 10 / frames % 10), (unsigned) each);
+        else
+        logInfo("OPTIMES op %02X t1 %X t2 %X: %u calls/frame, %u ns each raw\n", best >> 8, best & 0xF, best >> 4 & 0xF,
+                (unsigned) (opTimeCnt[best] / frames), (unsigned) each);
+        opTimeSum[best] = 0;
+    }
+    memset(opTimeSum, 0, sizeof(opTimeSum)); memset(opTimeCnt, 0, sizeof(opTimeCnt));
+}
+#endif
+
+static RValue executeBytecodeInstructionsWithBase(VMContext* ctx, CodeEntry* code, const uint8_t* loadedBytecode) {
     // codeLength and bytecodeBase are invariant for the lifetime of this executeBytecodeInstructions call, so let's hoist them to avoid the compiler emitting code to
     // reload the values at the end of every iteration.
     const uint32_t codeLength = code->length;
-    ctx->bytecodeBase = ctx->dataWin->bytecodeBuffer + (code->bytecodeAbsoluteOffset - ctx->dataWin->bytecodeBufferBase);
+    ctx->bytecodeBase = (uint8_t*) loadedBytecode;
     const uint8_t* const bytecodeBase = ctx->bytecodeBase;
     // If you just joined the stream: ip is short for instruction pointer chat
     // The ip is mutable, so we need to use VM_SYNC_IP and VM_RELOAD_IP every time an opcode handler may access it or write to it
@@ -2876,6 +2931,18 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
         ip += OpWord_operandSize(opword);
 
         uint8_t opcode = OpWord_opcode(opword);
+
+#ifdef PROFILE_OPTIMES
+        {
+            uint32_t nowT = sceKernelGetSystemTimeLow();
+            if (opTimeLastKey != 0) { opTimeSum[opTimeLastKey] += nowT - opTimeLastT; opTimeCnt[opTimeLastKey]++; }
+            uint32_t k = (uint32_t) opcode << 8 | (opword.value >> 16 & 0xFF);
+            if (OpWord_type1(opword) == GML_TYPE_VARIABLE && OpWord_hasOperand(opword) && opcode != OP_CALL) k = (k & 0xFF0F) | ((opword.value & 0xF) << 4);
+            if (opcode == OP_CALL) { k = 0x2000 + (resolveFuncOperand(extraData) & 0x1FFF); opTimeDw = ctx->dataWin; }
+            opTimeLastKey = k;
+            opTimeLastT = sceKernelGetSystemTimeLow();
+        }
+#endif
 
 #ifdef ENABLE_VM_OPCODE_PROFILER
         if (ctx->opcodeProfilerEnabled) {
@@ -3042,6 +3109,22 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                     // Inline fast path for the simple variable-assignment case: type1==VARIABLE, which is ~99.998% of all Pops in real workloads
                     RValue val = stackPop(ctx);
                     val = coerceIntStoreToReal(val, type2);
+#ifdef VM_FAST_SELF_STORE
+                    // Plain number into an existing self variable that holds nothing to release: write the slot directly.
+                    // Same result as resolveVariableWrite -> Instance_setSelfVar (no copy to make, nothing to free);
+                    // a map that is about to grow goes the ordinary way so its layout stays the same too.
+                    if (instanceType == INSTANCE_SELF && !val.ownsReference && (val.type == RVALUE_REAL || val.type == RVALUE_INT32 || val.type == RVALUE_BOOL)) {
+                        Variable* fastVarDef = resolveVarDef(ctx, varRef);
+                        Instance* fastInst = (Instance*) ctx->currentCallFrame->self;
+                        if (fastVarDef->varID >= 0 && fastInst != nullptr && fastInst->selfVars.capacity * 3 >= (fastInst->selfVars.count + 1) * 4) {
+                            RValue* fastSlot = IntRValueHashMap_findSlotInline(&fastInst->selfVars, fastVarDef->varID);
+                            if (fastSlot != nullptr && !fastSlot->ownsReference) {
+                                *fastSlot = val;
+                                break;
+                            }
+                        }
+                    }
+#endif
                     resolveVariableWrite(ctx, instanceType, varRef, val);
                 } else {
                     handlePop(ctx, type1, type2, varRef, varType, instanceType);
@@ -3065,10 +3148,22 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                     } else {
                         // Read both operands as locals before writing back, since the union means
                         // slotA->real and slotA->int32 share storage.
-                        GMLReal aVal = (aType == RVALUE_INT32) ? (GMLReal) slotA->int32 : slotA->real;
-                        GMLReal bVal = (bType == RVALUE_INT32) ? (GMLReal) slotB->int32 : slotB->real;
+#ifdef FAST_REAL_ENABLED
+                        // Whole numbers on both sides: integer arithmetic gives the very same double (see fast_real.h)
+                        int32_t fastA, fastB, fastResult;
+                        if ((aType == RVALUE_INT32 ? (fastA = slotA->int32, true) : FastReal_toExactInt32(slotA->real, &fastA)) &&
+                            (bType == RVALUE_INT32 ? (fastB = slotB->int32, true) : FastReal_toExactInt32(slotB->real, &fastB)) &&
+                            !__builtin_add_overflow(fastA, fastB, &fastResult)) {
+                            slotA->real = FastReal_fromInt32(fastResult);
+                            slotA->type = RVALUE_REAL;
+                        } else
+#endif
+                        {
+                        GMLReal aVal = (aType == RVALUE_INT32) ? GMLReal_fromInt32(slotA->int32) : slotA->real;
+                        GMLReal bVal = (bType == RVALUE_INT32) ? GMLReal_fromInt32(slotB->int32) : slotB->real;
                         slotA->real = aVal + bVal;
                         slotA->type = RVALUE_REAL;
+                        }
                     }
                     slotA->gmlStackType = OpWord_type2(opword);
                     ctx->stack.top--;
@@ -3102,10 +3197,22 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                     if (aType == RVALUE_INT32 && bType == RVALUE_INT32) {
                         slotA->int32 = slotA->int32 - slotB->int32;
                     } else {
-                        GMLReal aVal = (aType == RVALUE_INT32) ? (GMLReal) slotA->int32 : slotA->real;
-                        GMLReal bVal = (bType == RVALUE_INT32) ? (GMLReal) slotB->int32 : slotB->real;
+#ifdef FAST_REAL_ENABLED
+                        // Whole numbers on both sides: integer arithmetic gives the very same double (see fast_real.h)
+                        int32_t fastA, fastB, fastResult;
+                        if ((aType == RVALUE_INT32 ? (fastA = slotA->int32, true) : FastReal_toExactInt32(slotA->real, &fastA)) &&
+                            (bType == RVALUE_INT32 ? (fastB = slotB->int32, true) : FastReal_toExactInt32(slotB->real, &fastB)) &&
+                            !__builtin_sub_overflow(fastA, fastB, &fastResult)) {
+                            slotA->real = FastReal_fromInt32(fastResult);
+                            slotA->type = RVALUE_REAL;
+                        } else
+#endif
+                        {
+                        GMLReal aVal = (aType == RVALUE_INT32) ? GMLReal_fromInt32(slotA->int32) : slotA->real;
+                        GMLReal bVal = (bType == RVALUE_INT32) ? GMLReal_fromInt32(slotB->int32) : slotB->real;
                         slotA->real = aVal - bVal;
                         slotA->type = RVALUE_REAL;
+                        }
                     }
                     slotA->gmlStackType = OpWord_type2(opword);
                     ctx->stack.top--;
@@ -3135,10 +3242,22 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                     if (aType == RVALUE_INT32 && bType == RVALUE_INT32) {
                         slotA->int32 = slotA->int32 * slotB->int32;
                     } else {
-                        GMLReal aVal = (aType == RVALUE_INT32) ? (GMLReal) slotA->int32 : slotA->real;
-                        GMLReal bVal = (bType == RVALUE_INT32) ? (GMLReal) slotB->int32 : slotB->real;
+#ifdef FAST_REAL_ENABLED
+                        // Whole numbers on both sides: integer arithmetic gives the very same double (see fast_real.h)
+                        int32_t fastA, fastB, fastResult;
+                        if ((aType == RVALUE_INT32 ? (fastA = slotA->int32, true) : FastReal_toExactInt32(slotA->real, &fastA)) &&
+                            (bType == RVALUE_INT32 ? (fastB = slotB->int32, true) : FastReal_toExactInt32(slotB->real, &fastB)) &&
+                            !__builtin_mul_overflow(fastA, fastB, &fastResult) && (fastResult != 0 || (fastA >= 0 && fastB >= 0))) {
+                            slotA->real = FastReal_fromInt32(fastResult);
+                            slotA->type = RVALUE_REAL;
+                        } else
+#endif
+                        {
+                        GMLReal aVal = (aType == RVALUE_INT32) ? GMLReal_fromInt32(slotA->int32) : slotA->real;
+                        GMLReal bVal = (bType == RVALUE_INT32) ? GMLReal_fromInt32(slotB->int32) : slotB->real;
                         slotA->real = aVal * bVal;
                         slotA->type = RVALUE_REAL;
+                        }
                     }
                     slotA->gmlStackType = OpWord_type2(opword);
                     ctx->stack.top--;
@@ -3203,7 +3322,11 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                                 fastHit = true;
                                 break;
                             case RVALUE_REAL:
+#ifdef FAST_REAL_ENABLED
+                                top->int32 = FastReal_greaterThanHalf(top->real) ? 1 : 0;
+#else
                                 top->int32 = top->real > (GMLReal) 0.5 ? 1 : 0;
+#endif
                                 top->type = RVALUE_BOOL;
                                 fastHit = true;
                                 break;
@@ -3219,14 +3342,14 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                                 fastHit = true;
                                 break;
                             case RVALUE_REAL:
-                                top->int32 = (int32_t) top->real;
+                                top->int32 = RValue_toInt32(*top);
                                 top->type = RVALUE_INT32;
                                 fastHit = true;
                                 break;
                         }
                         break;
                     case 0x02: // Int32 -> Double (Real)
-                        top->real = (GMLReal) top->int32;
+                        top->real = GMLReal_fromInt32(top->int32);
                         top->type = RVALUE_REAL;
                         fastHit = true;
                         break;
@@ -3247,13 +3370,26 @@ static RValue executeBytecodeInstructions(VMContext* ctx, CodeEntry* code) {
                 uint8_t aType = slotA->type;
                 uint8_t bType = slotB->type;
 
-                // Inline fast path for INT32|REAL/INT32|REAL
-                if ((aType == RVALUE_INT32 || aType == RVALUE_REAL) && (bType == RVALUE_INT32 || bType == RVALUE_REAL)) {
-                    GMLReal a = aType == RVALUE_INT32 ? (GMLReal)slotA->int32 : slotA->real;
-                    GMLReal b = bType == RVALUE_INT32 ? (GMLReal)slotB->int32 : slotB->real;
-                    GMLReal diff = a - b;
+                // Inline fast path for INT32|REAL|BOOL on both sides (handleCmp turns a BOOL into a number the same way: 0 or 1)
+                if ((aType == RVALUE_INT32 || aType == RVALUE_REAL || aType == RVALUE_BOOL) && (bType == RVALUE_INT32 || bType == RVALUE_REAL || bType == RVALUE_BOOL)) {
                     GMLReal epsilon = (ctx->runner != NULL) ? ctx->runner->mathEpsilon : GML_MATH_EPSILON;
-                    int cmp = (GMLReal_fabs(diff) <= epsilon) ? 0 : (diff < 0) ? -1 : 1;
+                    int cmp;
+#ifdef FAST_REAL_ENABLED
+                    // Whole numbers on both sides and an epsilon below one: "equal within epsilon" is plain equality,
+                    // so the three-way result is the same as the double code below gives (see fast_real.h)
+                    int32_t fastA, fastB;
+                    if ((aType != RVALUE_REAL ? (fastA = slotA->int32, true) : FastReal_toExactInt32(slotA->real, &fastA)) &&
+                        (bType != RVALUE_REAL ? (fastB = slotB->int32, true) : FastReal_toExactInt32(slotB->real, &fastB)) &&
+                        FastReal_isNonNegativeBelowOne(epsilon)) {
+                        cmp = (fastA > fastB) - (fastB > fastA);
+                    } else
+#endif
+                    {
+                        GMLReal a = aType != RVALUE_REAL ? GMLReal_fromInt32(slotA->int32) : slotA->real;
+                        GMLReal b = bType != RVALUE_REAL ? GMLReal_fromInt32(slotB->int32) : slotB->real;
+                        GMLReal diff = a - b;
+                        cmp = (GMLReal_fabs(diff) <= epsilon) ? 0 : (diff < 0) ? -1 : 1;
+                    }
                     bool result;
                     switch (OpWord_comparisonFunction(opword)) {
                         case CMPOP_LESS_THAN:  result = cmp < 0;  break;
@@ -3503,7 +3639,8 @@ VMContext* VM_create(DataWin* dataWin) {
     }
 
     // Build reference lookup maps (file buffer stays read-only)
-    patchReferenceOperands(ctx);
+    // A baked code file already has the operands patched
+    if (dataWin->bytecodeBuffer != nullptr) patchReferenceOperands(ctx);
 
     // Scan VARI entries to find max varID for global scope
     // Built-in variables have varID == -6 (sentinel), skip those
@@ -3675,6 +3812,9 @@ static CodeLocals* resolveCodeLocals(VMContext* ctx, const char* codeName) {
 RValue VM_executeCode(VMContext* ctx, int32_t codeIndex, Instance* selfInstance, Instance* otherInstance, int32_t eventObjectIndex, int32_t eventType, int32_t eventSubtype, RValue* args, int32_t argCount) {
     require(codeIndex >= 0 && ctx->dataWin->code.count > (uint32_t) codeIndex);
     CodeEntry* code = &ctx->dataWin->code.entries[codeIndex];
+#ifdef PROFILE_OPTIMES
+    opTimeMark(0x0103); // from here: entering a script
+#endif
 
     // Create a CallFrame for this script
     CallFrame callFrame = {0};
@@ -3724,12 +3864,15 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex, Instance* selfInstance,
     ctx->currentCallFrame = &callFrame;
 
     // Execute the callee
-#ifdef ENABLE_VM_GML_PROFILER
+#if defined(ENABLE_VM_GML_PROFILER) && !defined(PROFILE_OPTIMES)
     Profiler_enter(ctx->profiler, code->name);
 #endif
     RValue result = executeBytecodeInstructions(ctx, code);
-#ifdef ENABLE_VM_GML_PROFILER
+#if defined(ENABLE_VM_GML_PROFILER) && !defined(PROFILE_OPTIMES)
     Profiler_exit(ctx->profiler);
+#endif
+#ifdef PROFILE_OPTIMES
+    opTimeMark(0x0101); // from here: leaving the script
 #endif
 
     requireMessage(ctx->savearefBalance == 0, "SAVEAREF/RESTOREAREF imbalance at end of VM_executeCode (unpaired SAVEAREF)");
@@ -3764,6 +3907,9 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex, Instance* selfInstance,
     // Keep in mind that recent GameMaker versions do seem to emit Pop/Popz when exiting loops (example: when using a repeat + return) but older versions DO need it
     unwindVMStack(ctx, stackTopWhenTheCallFrameWasCreated);
 
+#ifdef PROFILE_OPTIMES
+    opTimeMark(ctx->currentCallFrame != nullptr ? 0x0102 : 0); // back in the caller, or outside the interpreter
+#endif
     return result;
 }
 
@@ -4210,6 +4356,50 @@ void VM_buildCrossReferences(VMContext* ctx) {
             }
         }
     }
+}
+
+// Desktop bake helper for the PSP build. Marks every string the code pushes: STRING_MARK_DROPPED_CODE when the pusher is a
+// text script of a language in dropLanguages ("bra,chn,..." - scripts named *_db_*_<language>), STRING_MARK_KEPT_CODE otherwise.
+// Returns one byte per string (caller frees).
+uint8_t* VM_markCodeStrings(VMContext* ctx, const char* dropLanguages) {
+    DataWin* dw = ctx->dataWin;
+    uint8_t* marks = (uint8_t*) safeCalloc(dw->strg.count > 0 ? dw->strg.count : 1, 1);
+    uint32_t droppedScripts = 0;
+
+    repeat(dw->code.count, codeIdx) {
+        CodeEntry* code = &dw->code.entries[codeIdx];
+        uint8_t mark = STRING_MARK_KEPT_CODE;
+        const char* textScript = strstr(code->name, "_db_");
+        const char* suffix = strrchr(code->name, '_');
+        if (dropLanguages != nullptr && textScript != nullptr && suffix != nullptr && suffix > textScript + 3) {
+            size_t suffixLength = strlen(suffix + 1);
+            for (const char* item = dropLanguages; *item != 0;) {
+                const char* itemEnd = strchr(item, ',');
+                size_t itemLength = itemEnd != nullptr ? (size_t) (itemEnd - item) : strlen(item);
+                if (itemLength == suffixLength && memcmp(item, suffix + 1, itemLength) == 0) mark = STRING_MARK_DROPPED_CODE;
+                item += itemLength + (itemEnd != nullptr ? 1 : 0);
+            }
+        }
+        if (mark == STRING_MARK_DROPPED_CODE) {
+            droppedScripts++;
+            fprintf(stderr, "Left-out text script: %s\n", code->name);
+        }
+
+        const uint8_t* base = dw->bytecodeBuffer + (code->bytecodeAbsoluteOffset - dw->bytecodeBufferBase);
+        uint32_t ip = 0;
+        while (code->length > ip) {
+            OpWord opword = {BinaryUtils_readUint32(base + ip)};
+            ip += 4;
+            const uint8_t* extraData = base + ip;
+            ip += OpWord_operandSize(opword);
+            if (OpWord_opcode(opword) == OP_PUSH && OpWord_type1(opword) == GML_TYPE_STRING) {
+                int32_t stringIndex = BinaryUtils_readInt32(extraData);
+                if (stringIndex >= 0 && dw->strg.count > (uint32_t) stringIndex) marks[stringIndex] |= mark;
+            }
+        }
+    }
+    fprintf(stderr, "Left-out text scripts: %u\n", (unsigned) droppedScripts);
+    return marks;
 }
 
 struct VMDisasOpcodeEntry { uint32_t key; bool value; };

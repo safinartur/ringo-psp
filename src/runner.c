@@ -10,6 +10,9 @@
 #include "collision.h"
 #include "video.h"
 #include "fmod/fmod.h"
+#ifdef PLATFORM_PSP
+void pspMemMark(const char* tag, int minDeltaKB);
+#endif
 
 #include <stdint.h>
 #include "stdio_compat.h"
@@ -3211,6 +3214,9 @@ void Runner_initFirstRoom(Runner* runner) {
 
     // Run global init scripts with the global scope instance as "self"
     // In GMS 2.3+ (BC17), GLOB scripts store function declarations on "self" via Pop.v.v
+#ifdef PLATFORM_PSP
+    pspMemMark("before global scripts", 0);
+#endif
     repeat(dataWin->glob.count, i) {
         int32_t codeId = dataWin->glob.codeIds[i];
         if (codeId >= 0 && dataWin->code.count > (uint32_t) codeId) {
@@ -3227,6 +3233,9 @@ void Runner_initFirstRoom(Runner* runner) {
                 0
             );
             RValue_free(&result);
+#ifdef PLATFORM_PSP
+            pspMemMark(dataWin->code.entries[codeId].name, 24);
+#endif
         }
     }
 

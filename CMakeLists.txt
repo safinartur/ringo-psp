@@ -27,6 +27,24 @@ elseif(PLATFORM STREQUAL "switch")
 
 elseif(PLATFORM STREQUAL "webos")
     set(BACKEND "sdl2")
+
+elseif(PLATFORM STREQUAL "psp")
+    if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+        if(NOT DEFINED ENV{PSPDEV})
+            message(FATAL_ERROR "Please define PSPDEV to point to your SDK path!")
+        endif()
+        set(CMAKE_TOOLCHAIN_FILE "$ENV{PSPDEV}/psp/share/pspdev.cmake" CACHE PATH "toolchain file")
+    endif()
+
+    set(BACKEND "psp")
+    # No sceGu renderer yet: run the game logic with the no-op renderer
+    set(ENABLE_NOOP_RENDERER ON CACHE BOOL "Enable the no-op renderer (headless stub, no drawing)" FORCE)
+    set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
+    set(ENABLE_MODERN_GL OFF CACHE BOOL "Enable the modern OpenGL renderer" FORCE)
+    set(ENABLE_PHYSICS OFF CACHE BOOL "Enable Box2D physics support")
+    set(ENABLE_FMOD OFF CACHE BOOL "Enable standalone FMOD bank/event compatibility")
+    set(AUDIO_BACKEND "psp" CACHE STRING "Audio backend")
+    set(VIDEO_BACKEND "none" CACHE STRING "Video playback backend (ffmpeg or none)")
 endif()
 
 project(butterscotch C)
@@ -121,6 +139,8 @@ elseif(AUDIO_BACKEND STREQUAL "web")
     file(GLOB AUDIO_SOURCES src/audio/web/*.c src/audio/miniaudio/*.c)
 elseif(AUDIO_BACKEND STREQUAL "ps2")
     file(GLOB AUDIO_SOURCES src/audio/ps2/*.c)
+elseif(AUDIO_BACKEND STREQUAL "psp")
+    file(GLOB AUDIO_SOURCES src/audio/psp/*.c)
 elseif(NOT AUDIO_BACKEND STREQUAL "none")
     message(FATAL_ERROR "Invalid AUDIO_BACKEND!")
 endif()
@@ -147,8 +167,8 @@ if(BACKEND STREQUAL "noop")
     set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
     set(ENABLE_MODERN_GL OFF CACHE BOOL "Enable the modern OpenGL renderer" FORCE)
 endif()
-if(ENABLE_NOOP_RENDERER AND NOT BACKEND STREQUAL "noop")
-    message(FATAL_ERROR "ENABLE_NOOP_RENDERER is exclusive to BACKEND=noop")
+if(ENABLE_NOOP_RENDERER AND NOT BACKEND STREQUAL "noop" AND NOT BACKEND STREQUAL "psp")
+    message(FATAL_ERROR "ENABLE_NOOP_RENDERER is exclusive to BACKEND=noop and BACKEND=psp")
 endif()
 if(NOT ENABLE_WAD14 AND NOT ENABLE_WAD16 AND NOT ENABLE_WAD17)
     message(FATAL_ERROR "You need to build Butterscotch with at least one WAD version enabled!")
@@ -326,6 +346,9 @@ elseif(AUDIO_BACKEND STREQUAL "web")
 elseif(AUDIO_BACKEND STREQUAL "ps2")
     target_include_directories(butterscotch PUBLIC src/audio/ps2)
     add_compile_definitions(USE_PS2_AUDIO)
+elseif(AUDIO_BACKEND STREQUAL "psp")
+    target_include_directories(butterscotch PUBLIC src/audio/psp)
+    add_compile_definitions(USE_PSP_AUDIO)
 endif()
 
 # stb_ds
@@ -414,8 +437,16 @@ if(ENABLE_VM_EXCEPTIONS_LOGS)
     add_compile_definitions(ENABLE_VM_EXCEPTIONS_LOGS)
 endif()
 
-if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "webos" OR PLATFORM STREQUAL "web")
-    if(PLATFORM STREQUAL "webos")
+if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "webos" OR PLATFORM STREQUAL "web" OR PLATFORM STREQUAL "psp")
+    if(PLATFORM STREQUAL "psp")
+        add_compile_definitions(PLATFORM_PSP)
+
+        set(VM_GML_PROFILER_DEFAULT OFF)
+        set(VM_TRACING_DEFAULT OFF)
+        set(VM_OPCODE_PROFILER_DEFAULT OFF)
+        set(VM_STUB_LOGS_DEFAULT OFF)
+        set(ENABLE_FILE_PICKER OFF)
+    elseif(PLATFORM STREQUAL "webos")
         set(VM_GML_PROFILER_DEFAULT OFF)
         set(VM_TRACING_DEFAULT OFF)
         set(VM_OPCODE_PROFILER_DEFAULT OFF)
@@ -457,7 +488,12 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
     if(NOT ENABLE_LEGACY_GL AND NOT ENABLE_MODERN_GL AND NOT ENABLE_NOOP_RENDERER)
         message(FATAL_ERROR "You must enable at least one renderer!")
     endif()
-    file(GLOB GL_SOURCES src/image/*.c src/gl_common/*.c)
+    if(PLATFORM STREQUAL "psp")
+        # No OpenGL on the PSP
+        file(GLOB GL_SOURCES src/image/*.c)
+    else()
+        file(GLOB GL_SOURCES src/image/*.c src/gl_common/*.c)
+    endif()
     if(ENABLE_LEGACY_GL)
         file(GLOB GL_SOURCES ${GL_SOURCES} src/gl_legacy/*.c)
         target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/src/gl_legacy)
@@ -516,7 +552,7 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
     endif()
 
     set(PLATFORM_LIBRARIES bzip2 stb_ds sha1 stb_vorbis)
-    if(NOT PLATFORM STREQUAL "vita" AND NOT PLATFORM STREQUAL "switch")
+    if(NOT PLATFORM STREQUAL "vita" AND NOT PLATFORM STREQUAL "switch" AND NOT PLATFORM STREQUAL "psp")
         # GLAD
         add_library(glad STATIC vendor/glad/src/glad.c)
         target_include_directories(glad PUBLIC vendor/glad/include)
@@ -528,7 +564,7 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
     endif()
     if(WIN32)
         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} opengl32 gdi32 winmm)
-    elseif(NOT PLATFORM STREQUAL "vita" AND NOT PLATFORM STREQUAL "switch")
+    elseif(NOT PLATFORM STREQUAL "vita" AND NOT PLATFORM STREQUAL "switch" AND NOT PLATFORM STREQUAL "psp")
         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} ${CMAKE_DL_LIBS})
     endif()
 
@@ -594,6 +630,9 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         endif()
         add_compile_definitions(USE_NOOP)
         set(BACKEND_LIBRARIES "")
+    elseif(BACKEND STREQUAL "psp")
+        # lz4: texture pages are stored packed (src/psp/gu_renderer.c)
+        set(BACKEND_LIBRARIES pspdebug pspdisplay pspge pspgu pspctrl pspaudio psppower lz4)
     endif()
     if (PLATFORM STREQUAL "vita")
         set(BUTTERSCOTCH_CONSOLE_LIBS
@@ -656,6 +695,35 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         vita_create_vpk(Butterscotch.vpk ${VITA_TITLEID} eboot.bin
             VERSION ${VITA_VERSION}
             NAME ${VITA_APP_NAME}
+        )
+    elseif (PLATFORM STREQUAL "psp")
+        # No hardware doubles on the PSP: whole numbers take integer shortcuts in the interpreter (src/fast_real.h)
+        target_compile_definitions(butterscotch PRIVATE FAST_SOFT_DOUBLE VM_FAST_SELF_STORE)
+        # The PSP FPU is single precision only: numbers are floats (hardware) instead of software doubles, and values
+        # fit in 8 bytes. Checked against doubles on the PC: same rooms/objects/states, only last digits of fractions differ
+        target_compile_definitions(butterscotch PRIVATE USE_FLOAT_REALS NO_RVALUE_INT64)
+        # Out-of-memory allocations first drop cached textures/scripts and retry (src/psp/main.c)
+        target_link_options(butterscotch PRIVATE "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=strdup,--wrap=memalign")
+        # XMB title, icon (144x80), background (480x272) and, if present, background music (ATRAC3)
+        set(PSP_TITLE "Ringo Ishikawa" CACHE STRING "Title shown in the PSP menu")
+        set(PSP_ASSETS ${CMAKE_SOURCE_DIR}/psp-assets)
+        set(PSP_PBP_EXTRA "")
+        if(EXISTS ${PSP_ASSETS}/ICON0.PNG)
+            list(APPEND PSP_PBP_EXTRA ICON_PATH ${PSP_ASSETS}/ICON0.PNG)
+        endif()
+        if(EXISTS ${PSP_ASSETS}/PIC1.PNG)
+            list(APPEND PSP_PBP_EXTRA BACKGROUND_PATH ${PSP_ASSETS}/PIC1.PNG)
+        endif()
+        if(EXISTS ${PSP_ASSETS}/SND0.AT3)
+            list(APPEND PSP_PBP_EXTRA MUSIC_PATH ${PSP_ASSETS}/SND0.AT3)
+        endif()
+        create_pbp_file(
+            TARGET butterscotch
+            TITLE "${PSP_TITLE}"
+            ${PSP_PBP_EXTRA}
+            # Ask for the full 64 MB of the PSP-2000 and later (the PSP-1000 only has 32 MB)
+            MEMSIZE 1
+            BUILD_PRX
         )
     elseif (PLATFORM STREQUAL "switch")
         nx_generate_nacp(OUTPUT Butterscotch.nacp NAME "Butterscotch" AUTHOR "Butterscotch" VERSION "1.0.0")

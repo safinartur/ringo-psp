@@ -1,5 +1,6 @@
 #include "data_win.h"
 #include "binary_reader.h"
+#include "binary_utils.h"
 
 #include <stdbool.h>
 #include "stdio_compat.h"
@@ -9,6 +10,10 @@
 
 #include "stb_ds.h"
 #include "utils.h"
+#ifdef PSP
+#include <pspthreadman.h>
+#include "psp_power.h"
+#endif
 
 #ifdef _WIN32
     #include <windows.h>
@@ -77,10 +82,68 @@ static void unmapFile(uint8_t *ptr, size_t size) {
 
 // Reads a uint32 absolute file offset, resolves it into the pre-loaded STRG buffer,
 // and returns a pointer to the null-terminated string content at that offset.
+static const char* resolveStrgOffset(DataWin* dw, uint32_t offset) {
+    if (dw->strgRanges == nullptr) return (const char*) (dw->strgBuffer + (offset - dw->strgBufferBase));
+    uint32_t low = 0, high = dw->strgRangeCount;
+    while (high > low) {
+        uint32_t mid = (low + high) / 2;
+        StrgRange* range = &dw->strgRanges[mid];
+        if (range->fileOffset > offset) high = mid;
+        else if (offset >= range->fileOffset + range->length) low = mid + 1;
+        else return (const char*) (dw->strgBuffer + range->bufferPos + (offset - range->fileOffset));
+    }
+    return "";
+}
+
 static const char* readStringPtr(BinaryReader* reader, DataWin* dw) {
     uint32_t offset = BinaryReader_readUint32(reader);
     if (offset == 0) return nullptr;
-    return (const char*) (dw->strgBuffer + (offset - dw->strgBufferBase));
+    if (dw->trackStrgUse) hmput(dw->strgOffsetUse, offset, true);
+    return resolveStrgOffset(dw, offset);
+}
+
+// Loads only the pieces of the STRG chunk that the baked code file lists. Returns false when there is no usable list.
+static bool loadTrimmedStrg(DataWin* dw, BinaryReader* reader, size_t fileSize) {
+    FILE* baked = fopen(dw->bakedCodePath, "rb");
+    if (baked == nullptr) return false;
+    uint32_t header[BAKED_CODE_HEADER_SIZE / 4] = {0};
+    bool ok = fread(header, 1, sizeof(header), baked) == sizeof(header) && header[0] == BAKED_CODE_MAGIC && header[1] == BAKED_CODE_VERSION &&
+              header[4] == (uint32_t) fileSize && header[5] > 0;
+    uint32_t count = header[5];
+    uint32_t* table = nullptr;
+    if (ok) {
+        table = (uint32_t*) safeMalloc(count * 8);
+        ok = fseek(baked, (long) (BAKED_CODE_HEADER_SIZE + header[3]), SEEK_SET) == 0 && fread(table, 8, count, baked) == count;
+    }
+    fclose(baked);
+    uint32_t total = 0;
+    if (ok) {
+        repeat(count, i) {
+            if (table[i * 2] + table[i * 2 + 1] > fileSize) ok = false;
+            total += table[i * 2 + 1];
+        }
+        ok = ok && total == header[6];
+    }
+    if (!ok) { free(table); return false; }
+
+    dw->strgRanges = (StrgRange*) safeMalloc(count * sizeof(StrgRange));
+    dw->strgRangeCount = count;
+    dw->strgBuffer = (uint8_t*) safeMalloc(total);
+    size_t savedPosition = BinaryReader_getPosition(reader);
+    uint32_t position = 0;
+    repeat(count, i) {
+        StrgRange* range = &dw->strgRanges[i];
+        range->fileOffset = table[i * 2];
+        range->length = table[i * 2 + 1];
+        range->bufferPos = position;
+        BinaryReader_seek(reader, range->fileOffset);
+        BinaryReader_readBytes(reader, dw->strgBuffer + position, range->length);
+        position += range->length;
+    }
+    BinaryReader_seek(reader, savedPosition);
+    free(table);
+    logInfo("DataWin: strings trimmed to %u KB in %u pieces (%s)\n", (unsigned) (total / 1024), (unsigned) count, dw->bakedCodePath);
+    return true;
 }
 
 // Reads a pointer list header: count + absolute-offset pointers.
@@ -912,7 +975,12 @@ static void parseSPRT(BinaryReader* reader, DataWin* dw, bool skipLoadingPrecise
             uint32_t bytesPerRow = (spr->maskWidth + 7) / 8;
             uint32_t bytesPerMask = bytesPerRow * spr->maskHeight;
 
-            if (spr->sepMasks == 1 || !skipLoadingPreciseMasksForNonPreciseSprites) {
+            if (dw->lazyLoadMasks && spr->sepMasks == 1) {
+                // Leave the masks on disk: DataWin_spriteMask reads them when a collision check first needs them
+                spr->maskFileOffset = (uint32_t) BinaryReader_getPosition(reader);
+                spr->masks = nullptr;
+                BinaryReader_skip(reader, bytesPerMask * maskDataCount);
+            } else if (spr->sepMasks == 1 || !skipLoadingPreciseMasksForNonPreciseSprites) {
                 spr->masks = (uint8_t **)safeMalloc(maskDataCount * sizeof(uint8_t*));
                 if (dw->mappedFile) {
                     repeat(maskDataCount, j) {
@@ -2665,8 +2733,235 @@ static void parseCODE(BinaryReader* reader, DataWin* dw, uint32_t chunkLength, s
     size_t blobSize = chunkEnd - blobStart;
 
     dw->bytecodeBufferBase = blobStart;
+    dw->bytecodeBlobSize = blobSize;
+    dw->bytecodeSourceFileSize = (uint32_t) reader->fileSize;
+
+    // Entries that share one blob (a GlobalScript and the script it defines) share one cache slot
+    {
+        struct { uint32_t key; uint32_t value; }* owners = nullptr;
+        repeat(codeCount, i) {
+            CodeEntry* entry = &c->entries[i];
+            if (!entry->present) continue;
+            ptrdiff_t found = hmgeti(owners, entry->bytecodeAbsoluteOffset);
+            if (0 > found) {
+                hmput(owners, entry->bytecodeAbsoluteOffset, (uint32_t) i);
+                entry->owner = (uint32_t) i;
+                entry->blobLength = entry->length;
+            } else {
+                entry->owner = owners[found].value;
+                CodeEntry* owner = &c->entries[entry->owner];
+                if (entry->length > owner->blobLength) owner->blobLength = entry->length;
+            }
+        }
+        hmfree(owners);
+    }
+
+    if (dw->bakedCodePath != nullptr) {
+        FILE* codeFile = fopen(dw->bakedCodePath, "rb");
+        if (codeFile != nullptr) {
+            uint32_t header[BAKED_CODE_HEADER_SIZE / 4] = {0};
+            bool ok = fread(header, 1, sizeof(header), codeFile) == sizeof(header) && header[0] == BAKED_CODE_MAGIC && header[1] == BAKED_CODE_VERSION &&
+                      header[2] == (uint32_t) blobStart && header[3] == (uint32_t) blobSize && header[4] == (uint32_t) reader->fileSize;
+            if (ok) {
+                dw->codeFile = codeFile;
+                dw->bytecodeBuffer = nullptr;
+                logInfo("DataWin: bytecode stays on disk (%s, %u KB), loaded per script\n", dw->bakedCodePath, (unsigned) (blobSize / 1024));
+                return;
+            }
+            logWarn("DataWin: %s does not match this data.win, loading the bytecode whole\n", dw->bakedCodePath);
+            fclose(codeFile);
+        }
+    }
+
     dw->bytecodeBuffer = BinaryReader_readBytesAt(reader, blobStart, blobSize);
     if (dw->mappedFile) dropMappedRange(dw->mappedFile, chunkDataStart, chunkLength);
+}
+
+// ===[ Lazy bytecode ]===
+
+static int compareUint32(const void* a, const void* b) {
+    uint32_t x = *(const uint32_t*) a, y = *(const uint32_t*) b;
+    return (x > y) - (y > x);
+}
+
+bool DataWin_writeBakedCode(DataWin* dw, const char* path, const uint8_t* stringMarks) {
+    if (dw->bytecodeBuffer == nullptr) return false;
+
+    // Pieces of the STRG chunk to keep: {file offset, length} pairs, sorted, neighbours merged
+    uint32_t* pieces = nullptr;
+    uint32_t keptBytes = 0;
+    if (stringMarks != nullptr && dw->strgRanges == nullptr) {
+        uint32_t* starts = nullptr; // file offset of each kept string's length prefix
+        uint32_t droppedCount = 0, droppedBytes = 0, unusedCount = 0, unusedBytes = 0;
+        repeat(dw->strg.count, i) {
+            const char* text = dw->strg.strings[i];
+            if (text == nullptr) continue;
+            uint32_t offset = (uint32_t) ((const uint8_t*) text - dw->strgBuffer + dw->strgBufferBase);
+            uint32_t length = BinaryUtils_readUint32((const uint8_t*) text - 4);
+            bool byOffset = hmgeti(dw->strgOffsetUse, offset) >= 0;
+            if (!byOffset && stringMarks[i] == STRING_MARK_DROPPED_CODE) {
+                droppedCount++;
+                droppedBytes += length + 5;
+                continue;
+            }
+            if (!byOffset && stringMarks[i] == 0) { unusedCount++; unusedBytes += length + 5; }
+            arrput(starts, offset - 4);
+        }
+        qsort(starts, arrlen(starts), sizeof(uint32_t), compareUint32);
+        for (ptrdiff_t i = 0; arrlen(starts) > i; i++) {
+            uint32_t start = starts[i];
+            uint32_t end = start + 4 + BinaryUtils_readUint32(dw->strgBuffer + (start - dw->strgBufferBase)) + 1;
+            ptrdiff_t n = arrlen(pieces);
+            if (n > 0 && start <= pieces[n - 2] + pieces[n - 1] + 8) {
+                if (end > pieces[n - 2] + pieces[n - 1]) pieces[n - 1] = end - pieces[n - 2];
+            } else {
+                arrput(pieces, start);
+                arrput(pieces, end - start);
+            }
+        }
+        for (ptrdiff_t i = 0; arrlen(pieces) > i; i += 2) keptBytes += pieces[i + 1];
+        fprintf(stderr, "Strings: %u in all, %u left out (%u KB), %u used by nothing we know (%u KB, kept), kept %u KB in %u pieces\n",
+                (unsigned) dw->strg.count, (unsigned) droppedCount, (unsigned) (droppedBytes / 1024), (unsigned) unusedCount, (unsigned) (unusedBytes / 1024),
+                (unsigned) (keptBytes / 1024), (unsigned) (arrlen(pieces) / 2));
+        arrfree(starts);
+    }
+
+    FILE* out = fopen(path, "wb");
+    if (out == nullptr) { arrfree(pieces); return false; }
+    uint32_t header[BAKED_CODE_HEADER_SIZE / 4] = {0};
+    header[0] = BAKED_CODE_MAGIC;
+    header[1] = BAKED_CODE_VERSION;
+    header[2] = (uint32_t) dw->bytecodeBufferBase;
+    header[3] = (uint32_t) dw->bytecodeBlobSize;
+    header[4] = dw->bytecodeSourceFileSize;
+    header[5] = (uint32_t) (arrlen(pieces) / 2);
+    header[6] = keptBytes;
+    bool ok = fwrite(header, 1, sizeof(header), out) == sizeof(header) && fwrite(dw->bytecodeBuffer, 1, dw->bytecodeBlobSize, out) == dw->bytecodeBlobSize;
+    if (ok && arrlen(pieces) > 0) ok = fwrite(pieces, 4, (size_t) arrlen(pieces), out) == (size_t) arrlen(pieces);
+    fclose(out);
+    arrfree(pieces);
+    return ok;
+}
+
+static bool evictOneCodeBlob(DataWin* dw) {
+    CodeEntry* victim = nullptr;
+    repeat(dw->code.count, i) {
+        CodeEntry* entry = &dw->code.entries[i];
+        if (entry->cached == nullptr || entry->pins > 0) continue;
+        if (victim == nullptr || victim->lastUse > entry->lastUse) victim = entry;
+    }
+    if (victim == nullptr) return false;
+    free(victim->cached);
+    victim->cached = nullptr;
+    dw->codeCacheBytes -= victim->blobLength;
+    return true;
+}
+
+uint32_t DataWin_trimCodeCache(DataWin* dw, uint32_t keepBytes) {
+    if (dw->codeFile == nullptr) return 0;
+    uint32_t before = dw->codeCacheBytes;
+    while (dw->codeCacheBytes > keepBytes && evictOneCodeBlob(dw)) {}
+    return before - dw->codeCacheBytes;
+}
+
+const uint8_t* DataWin_acquireCodeSlow(DataWin* dw, CodeEntry* code) {
+    CodeEntry* owner = &dw->code.entries[code->owner];
+    if (owner->cached == nullptr) {
+        while (dw->codeCacheBytes + owner->blobLength > dw->codeCacheLimit && evictOneCodeBlob(dw)) {}
+        uint8_t* memory = (uint8_t*) malloc(owner->blobLength > 0 ? owner->blobLength : 4);
+        while (memory == nullptr && evictOneCodeBlob(dw)) memory = (uint8_t*) malloc(owner->blobLength > 0 ? owner->blobLength : 4);
+        requireMessage(memory != nullptr, "Out of memory loading a script");
+        long position = (long) (BAKED_CODE_HEADER_SIZE + (owner->bytecodeAbsoluteOffset - dw->bytecodeBufferBase));
+#ifdef PSP
+        // Handles opened before the console slept are no longer valid: wait until it is fully awake, then reopen
+        static uint32_t codeResumeSeen = 0;
+        pspWaitAwake();
+        if (codeResumeSeen != pspResumeCount) {
+            codeResumeSeen = pspResumeCount;
+            if (dw->codeFile != nullptr) fclose(dw->codeFile);
+            dw->codeFile = fopen(dw->bakedCodePath, "rb");
+            logInfo("DataWin: Reopened %s after resume\n", dw->bakedCodePath);
+        }
+        const int codeAttempts = 20;
+#else
+        const int codeAttempts = 2;
+#endif
+        bool ok = dw->codeFile != nullptr && fseek(dw->codeFile, position, SEEK_SET) == 0 && fread(memory, 1, owner->blobLength, dw->codeFile) == owner->blobLength;
+        for (int attempt = 1; !ok && codeAttempts > attempt; attempt++) {
+            // The handle may be stale (console woke up from sleep): reopen and retry
+#ifdef PSP
+            pspWaitAwake();
+            if (attempt > 1) sceKernelDelayThread(100 * 1000);
+#endif
+            if (dw->codeFile != nullptr) fclose(dw->codeFile);
+            dw->codeFile = fopen(dw->bakedCodePath, "rb");
+            ok = dw->codeFile != nullptr && fseek(dw->codeFile, position, SEEK_SET) == 0 && fread(memory, 1, owner->blobLength, dw->codeFile) == owner->blobLength;
+        }
+        requireMessage(ok, "Could not read a script from the baked code file");
+        owner->cached = memory;
+        dw->codeCacheBytes += owner->blobLength;
+        dw->codeCacheLoads++;
+    }
+    owner->lastUse = ++dw->codeTick;
+    owner->pins++;
+    return owner->cached;
+}
+
+// ===[ Lazy collision masks ]===
+
+uint32_t gSpriteMaskTick = 1;
+static DataWin* lazyMaskDataWin = nullptr;
+
+static void freeSpriteMasks(DataWin* dw, Sprite* spr) {
+    uint32_t bytesPerMask = ((spr->maskWidth + 7) / 8) * spr->maskHeight;
+    repeat(spr->maskCount, j) {
+        if (spr->masks[j] == nullptr) continue;
+        free(spr->masks[j]);
+        spr->masks[j] = nullptr;
+        dw->maskCacheBytes -= bytesPerMask;
+    }
+}
+
+uint8_t* DataWin_spriteMaskSlow(Sprite* spr, uint32_t frameIdx) {
+    DataWin* dw = lazyMaskDataWin;
+    uint32_t bytesPerMask = ((spr->maskWidth + 7) / 8) * spr->maskHeight;
+    if (spr->masks == nullptr) spr->masks = (uint8_t**) safeCalloc(spr->maskCount, sizeof(uint8_t*));
+
+    // Make room: drop the masks of sprites that were not touched since the previous load
+    while (dw->maskCacheBytes + bytesPerMask > dw->maskCacheLimit) {
+        Sprite* victim = nullptr;
+        repeat(dw->sprt.count, i) {
+            Sprite* other = &dw->sprt.sprites[i];
+            if (other == spr || other->maskFileOffset == 0 || other->masks == nullptr || other->maskLastUse >= gSpriteMaskTick) continue;
+            if (victim != nullptr && other->maskLastUse >= victim->maskLastUse) continue;
+            bool loaded = false;
+            repeat(other->maskCount, j) {
+                if (other->masks[j] != nullptr) { loaded = true; break; }
+            }
+            if (loaded) victim = other;
+        }
+        if (victim == nullptr) break;
+        freeSpriteMasks(dw, victim);
+    }
+
+    uint8_t* memory = (uint8_t*) safeMalloc(bytesPerMask);
+#ifdef PSP
+    pspBeforeDataWinRead();
+#endif
+    FILE* file = dw->lazyLoadFile;
+    long oldSeek = ftell(file);
+    fseek(file, (long) (spr->maskFileOffset + frameIdx * bytesPerMask), SEEK_SET);
+    size_t got = fread(memory, 1, bytesPerMask, file);
+    fseek(file, oldSeek, SEEK_SET);
+    if (got != bytesPerMask) {
+        logWarn("DataWin: short read for the collision mask of %s\n", spr->name);
+        memset(memory, 0xFF, bytesPerMask);
+    }
+    spr->masks[frameIdx] = memory;
+    dw->maskCacheBytes += bytesPerMask;
+    dw->maskCacheLoads++;
+    spr->maskLastUse = ++gSpriteMaskTick;
+    return memory;
 }
 
 static void parseVARI(BinaryReader* reader, DataWin* dw, uint32_t chunkLength) {
@@ -2822,7 +3117,7 @@ static void parseSTRG(BinaryReader* reader, DataWin* dw) {
         if (ptrs[i] == 0) continue;
         // Pointer table points to the string's length prefix.
         // The actual string content starts 4 bytes after.
-        s->strings[i] = (const char*)(dw->strgBuffer + (ptrs[i] + 4 - dw->strgBufferBase));
+        s->strings[i] = resolveStrgOffset(dw, ptrs[i] + 4);
     }
     free(ptrs);
 }
@@ -3053,6 +3348,10 @@ void DataWin_loadAudoIfNeeded(DataWin* dw, uint32_t audioEntryId) {
 
 // ===[ MAIN PARSE FUNCTION ]===
 
+#ifdef PLATFORM_PSP
+void pspMemMark(const char* tag, int minDeltaKB);
+#endif
+
 DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
     FILE* file = fopen(filePath, "rb");
     if (!file) {
@@ -3078,6 +3377,14 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
 
     // Allocate and zero-initialize DataWin
     DataWin* dw = (DataWin *)safeCalloc(1, sizeof(DataWin));
+    dw->lazyLoadMasks = options.lazyLoadMasks && (options.lazyLoadRooms || options.lazyLoadTextures || options.lazyLoadAudio);
+    dw->maskCacheLimit = 384 * 1024;
+    dw->bakedCodePath = options.bakedCodePath;
+#ifndef PLATFORM_PSP
+    dw->trackStrgUse = getenv("BS_BAKE_CODE") != nullptr;
+#endif
+    dw->codeCacheLimit = 1536 * 1024;
+    lazyMaskDataWin = dw;
 
     BinaryReader reader = BinaryReader_create(file, (size_t) fileSize);
 
@@ -3131,6 +3438,8 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
             dw->strgBufferBase = chunkDataStart;
             if (dw->mappedFile)
                 dw->strgBuffer = dw->mappedFile + chunkDataStart;
+            else if (dw->bakedCodePath != nullptr && loadTrimmedStrg(dw, &reader, fileSize))
+                ; // only the listed pieces are in memory
             else
                 dw->strgBuffer = BinaryReader_readBytesAt(&reader, chunkDataStart, chunkLength);
         }
@@ -3167,6 +3476,9 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
         exit(1);
     }
 
+#ifdef PLATFORM_PSP
+    pspMemMark("STRG kept (strings)", 0);
+#endif
     // Pass 2: Parse all chunks
     // For each chunk that will be parsed, we bulk-read the entire chunk into memory first
     // and then parse from the memory buffer. This dramatically reduces the number of physical
@@ -3217,14 +3529,21 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
         // Bulk-read the chunk data into memory for fast parsing
         uint8_t* chunkBuffer = nullptr;
         if (shouldParse && chunkLength > 0 && options.loadType == DATAWINLOADTYPE_LOAD_PER_CHUNK) {
-            chunkBuffer = (uint8_t *)malloc(chunkLength);
+            // Trimmed strings are in memory already: the parser only needs the table of pointers at the head of the chunk
+            uint32_t bulkLength = chunkLength;
+            if (dw->strgRanges != nullptr && memcmp(chunkName, "STRG", 4) == 0 && chunkLength >= 4) {
+                uint32_t stringCount = BinaryReader_readUint32(&reader);
+                BinaryReader_seek(&reader, chunkDataStart);
+                if (chunkLength >= 4 + (uint64_t) stringCount * 4) bulkLength = 4 + stringCount * 4;
+            }
+            chunkBuffer = (uint8_t *)malloc(bulkLength);
             if (chunkBuffer) {
-                size_t read = fread(chunkBuffer, 1, chunkLength, reader.file);
-                if (read != chunkLength) {
-                    logError("DataWin: short read on chunk %.4s (expected %u, got %zu)\n", chunkName, chunkLength, read);
+                size_t read = fread(chunkBuffer, 1, bulkLength, reader.file);
+                if (read != bulkLength) {
+                    logError("DataWin: short read on chunk %.4s (expected %u, got %zu)\n", chunkName, bulkLength, read);
                     exit(1);
                 }
-                BinaryReader_setBuffer(&reader, chunkBuffer, chunkDataStart, chunkLength);
+                BinaryReader_setBuffer(&reader, chunkBuffer, chunkDataStart, bulkLength);
             }
         }
 
@@ -3332,6 +3651,9 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
             BinaryReader_clearBuffer(&reader);
             free(chunkBuffer);
         }
+#ifdef PLATFORM_PSP
+        pspMemMark(chunkName, 0);
+#endif
 
         // Seek to chunk end (skip any unread data or trailing padding)
         if (options.loadType != DATAWINLOADTYPE_LOAD_PER_CHUNK) {
@@ -3424,7 +3746,7 @@ void DataWin_free(DataWin* dw) {
             free(dw->sprt.sprites[i].tpagIndices);
             arrfree(dw->sprt.sprites[i].messages);
             if (dw->sprt.sprites[i].masks != nullptr) {
-                if (!dw->mappedFile) {
+                if (!dw->mappedFile || dw->sprt.sprites[i].maskFileOffset != 0) {
                     repeat(dw->sprt.sprites[i].maskCount, j) {
                         free(dw->sprt.sprites[i].masks[j]);
                     }
@@ -3569,6 +3891,8 @@ void DataWin_free(DataWin* dw) {
 
     // STRG
     free(dw->strg.strings);
+    free(dw->strgRanges);
+    hmfree(dw->strgOffsetUse);
 
     // TXTR
     if (dw->txtr.textures) {
@@ -3594,6 +3918,10 @@ void DataWin_free(DataWin* dw) {
     if (!dw->mappedFile)
         free(dw->strgBuffer);
     free(dw->bytecodeBuffer);
+    if (dw->codeFile != nullptr) {
+        repeat(dw->code.count, i) free(dw->code.entries[i].cached);
+        fclose(dw->codeFile);
+    }
 
     // Close the lazy-load file handle (only open when lazyLoadRooms/lazyLoadTextures was enabled)
     if (dw->lazyLoadFile != nullptr) {
@@ -3650,6 +3978,9 @@ void DataWin_loadRoomPayload(DataWin* dw, int32_t roomIndex) {
     require(roomIndex >= 0 && dw->room.count > (uint32_t) roomIndex);
     Room* room = &dw->room.rooms[roomIndex];
     if (room->payloadLoaded) return;
+#ifdef PSP
+    pspBeforeDataWinRead();
+#endif
     requireMessage(dw->lazyLoadFile != nullptr, "DataWin_loadRoomPayload called without an open lazy-load FILE*");
 
     FILE* f = dw->lazyLoadFile;

@@ -126,7 +126,7 @@ static inline InstanceBBox Collision_computeBBox(Runner* runner, Instance* inst)
 }
 
 static inline bool Collision_hasFrameMasks(Sprite* sprite) {
-    return sprite != nullptr && sprite->sepMasks == 1 && sprite->masks != nullptr && sprite->maskCount > 0;
+    return sprite != nullptr && sprite->sepMasks == 1 && (sprite->masks != nullptr || sprite->maskFileOffset != 0) && sprite->maskCount > 0;
 }
 
 // Oriented bounding box for a sprite-bearing instance.
@@ -446,7 +446,7 @@ static inline bool Collision_pointInInstance(Sprite* spr, Instance* inst, GMLRea
     if (Collision_hasFrameMasks(spr)) {
         // Pick mask for current frame
         uint32_t frameIdx = ((uint32_t) inst->imageIndex) % spr->maskCount;
-        uint8_t* mask = spr->masks[frameIdx];
+        uint8_t* mask = DataWin_spriteMask(spr, frameIdx);
         // Masks are stored at maskWidth x maskHeight starting at (maskOffsetX, maskOffsetY) in sprite-local space.
         // Pre-2024.6 this is the full sprite with zero offset; 2024.6+ it is the bounding box.
         int32_t mx = ix - spr->maskOffsetX;

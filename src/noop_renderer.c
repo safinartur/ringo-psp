@@ -165,6 +165,7 @@ static int32_t noopCreateSurface(Renderer *renderer, int32_t width, int32_t heig
     NoopRenderer *noop = (NoopRenderer *)renderer;
     uint32_t id = noop->surfaceCount;
     noopEnsureSurfaceCapacity(noop, id + 1);
+    noop->surfaceCount = id + 1; // EnsureSurfaceCapacity only bumps the count when it grows the arrays
     noop->surfaceWidths[id] = width;
     noop->surfaceHeights[id] = height;
     noop->surfaceExistsFlag[id] = true;

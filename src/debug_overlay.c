@@ -30,7 +30,7 @@ void DebugOverlay_drawCollisionMasks(Runner* runner) {
         // Draw the precise mask pixels (only when not rotated, to keep this simple)
         if (hasPreciseMask && 0.0001 > GMLReal_fabs(inst->imageAngle)) {
             uint32_t frameIdx = ((uint32_t) inst->imageIndex) % spr->maskCount;
-            uint8_t* mask = spr->masks[frameIdx];
+            uint8_t* mask = DataWin_spriteMask(spr, frameIdx);
             uint32_t bytesPerRow = (spr->width + 7) / 8;
 
             GMLReal originX = (GMLReal) spr->originX;

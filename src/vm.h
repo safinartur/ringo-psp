@@ -278,6 +278,7 @@ void VM_free(VMContext* ctx);
 bool VM_isObjectOrDescendant(DataWin* dataWin, int32_t objectIndex, int32_t targetObjectIndex);
 int32_t VM_resolveInstanceTarget(VMContext* ctx, int32_t target);
 void VM_buildCrossReferences(VMContext* ctx);
+uint8_t* VM_markCodeStrings(VMContext* ctx, const char* dropLanguages);
 void VM_disassemble(VMContext* ctx, int32_t codeIndex);
 #ifdef ENABLE_VM_OPCODE_PROFILER
 // Prints a sorted summary of opcode execution counts to stderr. Does nothing if the opcode profiler was never enabled.

@@ -17,6 +17,9 @@ typedef struct {
     size_t bufferBase;
     size_t bufferSize;
     size_t bufferPos; // current read position relative to bufferBase
+    // True after seeking outside the buffer: reads come from the FILE* until a seek lands back inside the buffer.
+    // WinPack WADs (TranslaTale) point from one chunk into another, which breaks per-chunk loading otherwise.
+    bool outsideBuffer;
 } BinaryReader;
 
 BinaryReader BinaryReader_create(FILE* file, size_t fileSize);

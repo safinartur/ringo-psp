@@ -53,6 +53,11 @@ typedef struct {
     bool lazyLoadTextures;
     // If true, AUDO objects will be loaded on demand via DataWin_loadAudoIfNeeded.
     bool lazyLoadAudio;
+    // If true, precise collision masks stay on disk and are read on first use (needs one of the lazy options above so the file stays open).
+    bool lazyLoadMasks;
+    // Optional path of a "baked code" file (the CODE bytecode blob with reference chains already resolved, written by the desktop build).
+    // When it exists and matches this data.win, bytecode is read from it one script at a time instead of being held in memory whole.
+    const char* bakedCodePath;
 
     // When lazyLoadRooms is true, this list indicates which rooms should be loaded during load time instead of demand. They will also not be freed.
     StringBooleanEntry* eagerlyLoadedRooms;
@@ -246,6 +251,8 @@ typedef struct {
     int32_t* tpagIndices;    // resolved TPAG indices (one per frame); -1 for unresolved
     uint32_t maskCount;       // number of collision masks (one per frame, or 0)
     uint8_t** masks;          // array of maskCount packed bit arrays (nullptr if none)
+    uint32_t maskFileOffset;  // lazy masks: absolute file offset of the first mask (0 = not lazy)
+    uint32_t maskLastUse;     // lazy masks: tick of the last access, for eviction
     // Collision mask storage dimensions. Pre-2024.6 these equal the full sprite width/height with zero offset.
     // GMS 2024.6+ stores masks at bounding-box dimensions, so the mask covers only [maskOffsetX, maskOffsetX+maskWidth).
     uint32_t maskWidth;
@@ -909,6 +916,12 @@ typedef struct {
     uint16_t argumentsCount;
     uint32_t bytecodeAbsoluteOffset;
     uint32_t offset;
+    // Lazy bytecode (baked code file): entries that share one blob share the cache slot of the "owner" entry
+    uint32_t owner;       // index of the entry that owns the blob
+    uint32_t blobLength;  // owner only: bytes to load
+    uint8_t* cached;      // owner only: loaded bytecode, nullptr when not in memory
+    uint32_t lastUse;     // owner only
+    uint16_t pins;        // owner only: number of running activations
 } CodeEntry;
 
 typedef struct {
@@ -1011,9 +1024,22 @@ typedef struct {
     uint32_t build;
 } DetectedFormat;
 
+typedef struct StrgRange {
+    uint32_t fileOffset; // absolute offset in data.win
+    uint32_t length;
+    uint32_t bufferPos;  // where the piece sits in strgBuffer
+} StrgRange;
+
 // ===[ Top-level DataWin container ]===
 struct DataWin {
     uint8_t* strgBuffer;        // owned copy of STRG chunk raw data
+    // Trimmed strings (baked code file lists the pieces of the STRG chunk worth keeping): strgBuffer then holds only
+    // those pieces back to back, and a string that was left out reads as ""
+    struct StrgRange* strgRanges;
+    uint32_t strgRangeCount;
+    // Desktop bake helper: every string offset that some chunk resolved (those strings must be kept)
+    bool trackStrgUse;
+    struct { uint32_t key; bool value; }* strgOffsetUse;
     // Absolute file offset of strgBuffer[0], we need this because data.win stores absolute offsets (from the beginning of the data.win file) instead of relative offsets
     size_t strgBufferBase;
 
@@ -1060,7 +1086,58 @@ struct DataWin {
     bool lazyLoadRooms; // mirrors the parser option so Runner can branch without re-reading options
     bool lazyLoadTextures; // ditto, but with TXTR pages
     bool lazyLoadAudio; // ditto, but with AUDO entries
+
+    // Lazy collision masks
+    bool lazyLoadMasks;
+    uint32_t maskCacheBytes;
+    uint32_t maskCacheLimit;
+    uint32_t maskCacheLoads;
+    uint32_t maskTick;
+
+    // Lazy bytecode: bytecodeBuffer is nullptr and scripts are read from codeFile on first use
+    const char* bakedCodePath;
+    FILE* codeFile;
+    size_t bytecodeBlobSize;
+    uint32_t bytecodeSourceFileSize; // size of the data.win the blob came from (baked code files are tied to it)
+    uint32_t codeCacheBytes;
+    uint32_t codeCacheLimit;
+    uint32_t codeCacheLoads;
+    uint32_t codeTick;
 };
+
+#define BAKED_CODE_MAGIC 0x444F4352u // "RCOD"
+#define BAKED_CODE_HEADER_SIZE 32
+#define BAKED_CODE_VERSION 2
+// Bits of the per-string marks handed to DataWin_writeBakedCode
+#define STRING_MARK_KEPT_CODE 1    // pushed by code that the PSP build runs
+#define STRING_MARK_DROPPED_CODE 2 // pushed by a script that is left out (text of a language nobody picks)
+
+// Writes the (already patched) bytecode blob to a baked code file, followed by the list of STRG pieces to keep
+// (a string goes away only when nothing but left-out scripts uses it; marks may be nullptr to keep them all). Returns false on I/O failure.
+bool DataWin_writeBakedCode(DataWin* dw, const char* path, const uint8_t* stringMarks);
+const uint8_t* DataWin_acquireCodeSlow(DataWin* dw, CodeEntry* code);
+// Returns the bytecode of a code entry and keeps it in memory until DataWin_releaseCode
+static inline const uint8_t* DataWin_acquireCode(DataWin* dw, CodeEntry* code) {
+    if (dw->bytecodeBuffer != nullptr) return dw->bytecodeBuffer + (code->bytecodeAbsoluteOffset - dw->bytecodeBufferBase);
+    return DataWin_acquireCodeSlow(dw, code);
+}
+static inline void DataWin_releaseCode(DataWin* dw, CodeEntry* code) {
+    if (dw->bytecodeBuffer == nullptr) dw->code.entries[code->owner].pins--;
+}
+// Frees cached scripts that are not running. Returns the number of bytes released.
+uint32_t DataWin_trimCodeCache(DataWin* dw, uint32_t keepBytes);
+
+uint8_t* DataWin_spriteMaskSlow(Sprite* spr, uint32_t frameIdx);
+// Returns the packed collision mask of one frame (reads it from disk when masks are lazy)
+extern uint32_t gSpriteMaskTick;
+static inline uint8_t* DataWin_spriteMask(Sprite* spr, uint32_t frameIdx) {
+    if (spr->maskFileOffset == 0) return spr->masks[frameIdx];
+    if (spr->masks != nullptr && spr->masks[frameIdx] != nullptr) {
+        spr->maskLastUse = gSpriteMaskTick;
+        return spr->masks[frameIdx];
+    }
+    return DataWin_spriteMaskSlow(spr, frameIdx);
+}
 
 DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options);
 void DataWin_free(DataWin* dataWin);
